@@ -5,7 +5,7 @@ from functools import wraps
 
 HELP = """AGY 管理员指令
 /agy status - 运行状态
-/agy quota - 账号额度
+/agy quota [refresh] - 查看账号额度，加 refresh 立即刷新
 /agy usage [30|90|365] - 每日用量
 /agy cost - 成本与复用
 /agy models - 已配置模型

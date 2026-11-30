@@ -191,15 +191,21 @@ class AgyProviderPlugin(Star):
 
     @agy.command("quota")
     @admin_command
-    async def quota(self, event: AstrMessageEvent):
+    async def quota(self, event: AstrMessageEvent, action: str = ""):
         service = self.setup_service
         if self.stopping or service is None:
             yield event.plain_result("AGY 插件尚未就绪。")
+        elif action not in ("", "refresh"):
+            yield event.plain_result("用法：/agy quota [refresh]")
         elif service.login.busy:
             yield event.plain_result("登录中，请稍后查询额度。")
         else:
             try:
-                message = quota_text(await service.quota.refresh())
+                if action == "refresh":
+                    data = await service.quota.refresh(force=True)
+                else:
+                    data = await service.quota.refresh()
+                message = quota_text(data)
             except AgyError as exc:
                 if exc.code != "CLOSED":
                     raise

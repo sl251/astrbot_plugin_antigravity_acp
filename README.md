@@ -108,7 +108,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 - **只读诊断与统计指令**：
   - `/agy doctor`：进行无损连通性与会话自检。
   - `/agy cost` 查看各实例近 24 小时的缓存复用、Token 与进程池摘要。已结算的脱敏统计可跨插件重载恢复。
-  - `/agy quota` 手动查询官方 CLI 账号额度，`/agy usage [30|90|365]` 查看本地每日用量，`/agy help` 列出全部指令。
+  - `/agy quota` 查看官方 CLI 账号额度，`/agy quota refresh` 跳过额度缓存和失败冷却，立即查询。`/agy usage [30|90|365]` 查看本地每日用量，`/agy help` 列出全部指令。
   - 进入运行监控时按需更新账号额度，60 秒内优先使用缓存。也可点击「刷新额度」立即查询。剩余额度通过官方 CLI 的 `/usage` 获取，目前 ACP 尚未提供原生额度查询接口，该方式在第三方客户端中的支持情况仍待官方确认。
   - QQ 私聊中 `/new` 正常、`/agy cost` 被当成聊天时，请在该会话实际使用的 AstrBot 配置「可用插件」中勾选 `astrbot_plugin_antigravity_acp` 并保存，再发 `/agy help`。
 - **工具跑得久之后出现 `TOOL_STALE` / `TOOL_TIMEOUT`，或回复与工具结果无关**：确认已加载含 #45 修复的版本。宿主迟到的工具结果满足会话与原调用校验时可用于一次无工具生成，禁止重发工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。

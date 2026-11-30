@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,12 +14,13 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .errors import AgyError
+from .errors import AgyError, remote_error
 from .process import build_child_env, capture, cli_version, resolve_binary, spawn, stop_process
 
 CACHE_TTL_SECONDS = 60
 RETRY_COOLDOWN_SECONDS = 60
 MANUAL_RETRY_ERRORS = {"AUTH", "NOT_INSTALLED", "UNSUPPORTED"}
+CONNECTION_ERRORS = {"PROXY", "PROXY_AUTH", "NETWORK", "TLS"}
 
 MESSAGES = {
     "AUTH": "请在环境与认证页完成官方 CLI 登录。",
@@ -43,7 +45,11 @@ def _groups(raw):
         if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
             raise ValueError
         if payload["status"].lower() not in {"success", "complete"}:
-            if "authenticat" in str(payload.get("error", "")).lower():
+            reason = str(payload.get("error", ""))
+            detail = remote_error(reason[:4096])
+            if detail.code in CONNECTION_ERRORS:
+                raise detail
+            if "authenticat" in reason.lower():
                 raise AgyError("AUTH", MESSAGES["AUTH"])
             raise AgyError("QUOTA_FAILED", MESSAGES["QUOTA_FAILED"])
         command = payload["command"]
@@ -98,21 +104,33 @@ async def _usage(binary, env, cwd):
             window = tail + chunk.lower()
             if any(marker in window for marker in (b"accounts.google.com/", b"oauth2/auth",
                     b"authentication failed", b"authorization code", b"sign in to continue")):
+                detail = remote_error(window.decode("utf-8", "replace"))
+                if detail.code == "PROXY_AUTH":
+                    raise detail
                 raise AgyError("AUTH", MESSAGES["AUTH"])
             if b"unknown flag" in window or b"unknown command" in window:
                 raise AgyError("UNSUPPORTED", MESSAGES["UNSUPPORTED"])
-            tail = window[-64:]
+            tail = window[-4096:]
+        return tail
 
     tasks = [asyncio.create_task(stdout()), asyncio.create_task(stderr())]
     try:
         proc.stdin.close()
-        out, _ = await asyncio.gather(*tasks)
+        out, err = await asyncio.gather(*tasks)
         rc = await proc.wait()
         if rc != 0:
+            detail = remote_error(err.decode("utf-8", "replace"))
+            if detail.code in CONNECTION_ERRORS:
+                detail.exit_code = rc
+                raise detail
             if b"authentication failed" in out.lower():
-                raise AgyError("AUTH", MESSAGES["AUTH"])
-            raise AgyError("QUOTA_FAILED", MESSAGES["QUOTA_FAILED"])
-        return _groups(out)
+                raise AgyError("AUTH", MESSAGES["AUTH"], exit_code=rc)
+            raise AgyError("QUOTA_FAILED", MESSAGES["QUOTA_FAILED"], exit_code=rc)
+        try:
+            return _groups(out)
+        except AgyError as exc:
+            exc.exit_code = rc
+            raise
     finally:
         try:
             await stop_process(proc)
@@ -136,8 +154,10 @@ def _environment():
 
 
 class QuotaService:
-    def __init__(self, settings):
+    def __init__(self, settings, *, logger=None):
         self.settings = settings
+        self.logger = logger if logger is not None else logging.getLogger(__name__)
+        self.version_cache = None
         self.secret = secrets.token_bytes(32)
         self.key = None
         self.task = None
@@ -204,27 +224,69 @@ class QuotaService:
         return {**self.snapshot(), "stale": True, "groups": [], "fetched_at": None,
                 "error": {"code": "ENV_CHANGED", "message": MESSAGES["ENV_CHANGED"]}}
 
+    async def _cli_version(self, binary, env):
+        try:
+            info = Path(binary).stat()
+            key = (binary, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            key = None
+        if self.version_cache is not None and self.version_cache[0] == key:
+            return self.version_cache[1]
+        self.version_cache = None
+        version = cli_version(await capture([binary, "--version"], 30, env=env))
+        if key is not None and version is not None:
+            self.version_cache = (key, version)
+        return version
+
     async def _refresh(self, generation):
         version = code = None
+        started = time.monotonic()
+        version_ms = usage_ms = None
+        stage = "resolve"
         try:
             async with asyncio.timeout(30):
                 binary = resolve_binary(self.settings)
                 env = build_child_env(self.settings)
-                banner = await capture([binary, "--version"], 30, env=env)
-                version = cli_version(banner)
+                stage = "version"
+                probe_start = time.monotonic()
+                try:
+                    version = await self._cli_version(binary, env)
+                finally:
+                    version_ms = round((time.monotonic() - probe_start) * 1000)
                 # Older clients may treat an unknown slash command as a prompt.
                 if not version or tuple(map(int, version.split("."))) < (1, 5, 17):
                     raise AgyError("UNSUPPORTED", MESSAGES["UNSUPPORTED"])
-                with tempfile.TemporaryDirectory(prefix="agy-usage-") as directory:
-                    groups = await _usage(binary, env, Path(directory))
-        except TimeoutError:
-            code = "TIMEOUT"
-        except AgyError as exc:
-            code = "NOT_INSTALLED" if exc.code == "COMMAND_NOT_FOUND" else exc.code
+                stage = "tempdir"
+                directory = tempfile.TemporaryDirectory(prefix="agy-usage-")
+                stage = "usage"
+                usage_start = time.monotonic()
+                try:
+                    groups = await _usage(binary, env, Path(directory.name))
+                finally:
+                    usage_ms = round((time.monotonic() - usage_start) * 1000)
+                    try:
+                        directory.cleanup()
+                    except OSError as exc:
+                        self.logger.warning(
+                            f"AGY quota stage=cleanup exception={type(exc).__name__} "
+                            f"errno={exc.errno} winerror={getattr(exc, 'winerror', None)}"
+                        )
+        except (AgyError, OSError, ValueError) as exc:
+            reason = "TIMEOUT" if isinstance(exc, TimeoutError) else getattr(exc, "code", "QUOTA_FAILED")
+            code = "NOT_INSTALLED" if reason == "COMMAND_NOT_FOUND" else reason
             if code not in MESSAGES:
                 code = "QUOTA_FAILED"
-        except (OSError, ValueError):
-            code = "QUOTA_FAILED"
+            self.logger.warning(
+                f"AGY quota stage={stage} code={code} reason={reason} exception={type(exc).__name__} "
+                f"exit_code={getattr(exc, 'exit_code', None)} errno={getattr(exc, 'errno', None)} "
+                f"winerror={getattr(exc, 'winerror', None)} version_ms={version_ms} usage_ms={usage_ms} "
+                f"total_ms={round((time.monotonic() - started) * 1000)}"
+            )
+        else:
+            self.logger.debug(
+                f"AGY quota version_ms={version_ms} usage_ms={usage_ms} "
+                f"total_ms={round((time.monotonic() - started) * 1000)}"
+            )
         observable = self._sync()
         if generation != self.generation:
             return self._environment_changed(), self.generation

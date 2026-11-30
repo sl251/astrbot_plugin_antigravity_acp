@@ -214,7 +214,7 @@ class Onboarding:
     def __init__(self, context, settings, config=None):
         self.context, self.settings = context, settings
         self.config = config
-        self.quota = QuotaService(settings)
+        self.quota = QuotaService(settings, logger=logger)
         self.root = plugin_data_root()
         self.csrf = secrets.token_urlsafe(32)
         self.closed = False

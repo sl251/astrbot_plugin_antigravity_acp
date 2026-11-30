@@ -50,6 +50,8 @@ GET `monitor/quota` 仅读内存缓存并核验环境，不启动 CLI。进入�
 
 POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，省略或 `true` 跳过成功缓存和失败冷却。`force=false` 与 `/agy quota` 走 60 秒缓存；可观察的同一登录环境中，暂态失败冷却 60 秒，`AUTH`、`NOT_INSTALLED` 或 `UNSUPPORTED` 等待手动刷新或环境变化。并发合并。`QuotaService` 先检查 CLI ≥ 1.5.17，再在临时工作目录运行官方 `agy -p /usage --output-format json`，含版本检查总超时 30 秒。只接受 `usage` 命令结果，存在 `num_turns` 时必须为整数 0。子进程继承服务用户的认证环境，插件仅读认证文件元数据。代理由插件 `proxy_mode` 决定，`custom` 注入 `proxy_url`，`direct` 清除 HTTP/HTTPS/ALL 代理变量（含大小写），`inherit` 继承原环境。
 
+管理员可用 `/agy quota refresh` 跳过额度缓存和失败冷却，与 WebUI 手动刷新一样合并正在执行的查询。服务复用同一可执行文件已确认的版本，路径或文件元数据变化后重新探测。查询失败时，插件日志记录阶段、错误分类、可用的退出码和耗时。临时目录删除失败单独告警，已解析的额度仍可返回。
+
 快照为 schema v1，`source="official_cli"`。`fetched_at` 是实际 UTC 采样时间，初始为 `null`，`groups=[]`、`error=null`。`groups[]` 含 `name`、`models_shared` 和 `buckets`，每个 bucket 有 `id`、`name`、`window`、`remaining_fraction`（0–1）、`reset_time`（UTC 或 `null`）。同组共享额度，不推算绝对额度。`capability` 为 `unknown/supported/unsupported`，`cli_version` 可为 `null`。
 
 查询失败通过 HTTP 200 快照内的脱敏 `error.code/message` 表达，代码见 [quota.py](../agy_provider/quota.py)。同环境暂态失败可保留上次成功值并标 `stale=true`。登录流程、环境变更及认证失效废弃旧值；`login_env` 为服务内匿名标记。不可观察的原生认证环境只返回当次查询结果，后续不复用快照和冷却。插件停用取消查询并清空缓存。
@@ -76,7 +78,7 @@ GET `monitor/daily/30`、`monitor/daily/90`、`monitor/daily/365` 返回 schema 
 | `/agy setup`、`/agy models` | 设置入口、模型和实例 |
 | `/agy use <provider_id>` | 切换当前会话 |
 | `/agy status`、`/agy doctor` | 加载状态、无生成自检 |
-| `/agy cost`、`/agy quota` | 本地成本统计、官方额度 |
+| `/agy cost`、`/agy quota [refresh]` | 本地成本统计、官方额度 |
 | `/agy usage [30&#124;90&#124;365]` | 每日用量摘要，默认 90 天，附最近 28 天文本热力图 |
 
 需插件启用且宿主已分发该消息。非管理员裸命令或已注册子命令只收到 `FORBIDDEN`。`setup/status.command_scope_warning` 只检查默认配置的插件范围，会话独立配置由管理员核对。
