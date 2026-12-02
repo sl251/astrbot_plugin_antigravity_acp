@@ -1,12 +1,17 @@
 """版本一致性、分发归档配置、敏感扫描增强与历史二分裁剪等价性测试。"""
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from zipfile import ZipFile
 
 from tests import astrbot_stub  # noqa: F401
 from agy_provider._version import PLUGIN_VERSION
@@ -14,6 +19,60 @@ from agy_provider.messages import digest, prompt_blocks, replay
 from tools import check_sensitive
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SETUP_ROOT = REPO_ROOT / "views" / "setup"
+JS_IMPORT = re.compile(
+    r"""^\s*(?:import\s+(?:[^;'"()]+?\s+from\s+)?|"""
+    r"""export\s+(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+)['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+CSS_IMPORT = re.compile(r"""@import\s+(?:url\(\s*)?['"]?([^'"\s);]+)""")
+
+
+class _ViewLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        tag_name = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs if v}
+        # 对脚本与样式等可执行/渲染依赖，严格收集且不得因外部 scheme/netloc 跳过。
+        if tag_name == "script" and "src" in attr_map:
+            self.links.append((True, attr_map["src"]))
+        elif tag_name == "link" and "href" in attr_map:
+            self.links.append((True, attr_map["href"]))
+        else:
+            for key in ("src", "href"):
+                if key in attr_map:
+                    self.links.append((False, attr_map[key]))
+
+
+def _git(*args, env=None) -> bytes:
+    return subprocess.run(
+        ["git", *args], cwd=REPO_ROOT, env=env, check=True, capture_output=True,
+    ).stdout
+
+
+def _view_archive() -> bytes:
+    if not _git("status", "--porcelain", "--untracked-files=all", "--", "views/setup", ".gitattributes"):
+        return _git("archive", "--format=zip", "HEAD")
+
+    # 开发时归档候选源码。独立索引和对象目录保护主仓库、暂存区及其他 worktree。
+    objects = _git("rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        object_dir = directory / "objects"
+        object_dir.mkdir()
+        env = {
+            **os.environ,
+            "GIT_INDEX_FILE": str(directory / "index"),
+            "GIT_OBJECT_DIRECTORY": str(object_dir),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+        }
+        _git("read-tree", "HEAD", env=env)
+        _git("add", "--all", "--", "views/setup", ".gitattributes", env=env)
+        tree = _git("write-tree", env=env).decode().strip()
+        return _git("archive", "--format=zip", tree, env=env)
 
 
 def _linear_replay_reference(messages: list[dict], budget: int) -> tuple[str, int]:
@@ -44,6 +103,68 @@ def _linear_replay_reference(messages: list[dict], budget: int) -> tuple[str, in
 
 
 class ReleaseHygieneTests(unittest.TestCase):
+    def test_setup_view_static_dependencies_are_safe_and_archived(self):
+        if not shutil.which("git") or not (REPO_ROOT / ".git").exists():
+            self.skipTest("需要 Git 工作树以验证真实分发归档")
+
+        files = set()
+        pending = [SETUP_ROOT / "index.html", SETUP_ROOT / "app.js", SETUP_ROOT / "style.css"]
+        while pending:
+            path = pending.pop()
+            if path in files:
+                continue
+            self.assertTrue(path.is_file(), path)
+            files.add(path)
+            source = path.read_text(encoding="utf-8")
+            if path.suffix == ".html":
+                parser = _ViewLinks()
+                parser.feed(source)
+                links = parser.links
+            elif path.suffix == ".js":
+                links = [(True, link) for link in JS_IMPORT.findall(source)]
+            else:
+                links = [(True, link) for link in CSS_IMPORT.findall(source)]
+
+            for must_be_local, link in links:
+                url = urlsplit(link)
+                relative = unquote(url.path)
+                if not must_be_local and (url.scheme or url.netloc or not relative.endswith((".js", ".css"))):
+                    continue
+                with self.subTest(importer=path.relative_to(SETUP_ROOT), link=link):
+                    self.assertFalse(url.scheme or url.netloc, f"禁止视图引用外部依赖：{link}")
+                    self.assertTrue(relative.endswith((".js", ".css")))
+                    if path.suffix == ".js":
+                        self.assertTrue(relative.startswith("./"))
+                    self.assertNotIn("\\", relative)
+                    self.assertNotIn("..", relative.split("/"))
+                    self.assertFalse(relative.startswith("/"))
+                    dependency = path.parent / relative
+                    resolved = dependency.resolve()
+                    self.assertTrue(resolved.is_relative_to(SETUP_ROOT.resolve()))
+                    self.assertNotEqual(dependency.relative_to(SETUP_ROOT).parts[0], "assets")
+                    self.assertNotEqual(resolved.relative_to(SETUP_ROOT.resolve()).parts[0], "assets")
+                    pending.append(dependency)
+
+        modules = set((SETUP_ROOT / "modules").glob("*.js"))
+        self.assertTrue(modules)
+        self.assertTrue(modules <= files, f"模块未接入页面入口：{modules - files}")
+        with ZipFile(BytesIO(_view_archive())) as archive:
+            names = set(archive.namelist())
+            for path in files:
+                name = path.relative_to(REPO_ROOT).as_posix()
+                self.assertIn(name, names)
+                self.assertEqual(archive.read(name), path.read_bytes(), name)
+            self.assertFalse(any(name.startswith("views/setup/assets/") for name in names))
+
+    def test_setup_view_javascript_passes_node_syntax_check(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("本机未安装 Node.js，CI 会执行前端语法检查")
+        for path in sorted(SETUP_ROOT.rglob("*.js")):
+            with self.subTest(script=path.relative_to(SETUP_ROOT)):
+                result = subprocess.run([node, "--check", str(path)], capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_single_source_version_matches_metadata_and_runtime_modules(self):
         meta_text = (REPO_ROOT / "metadata.yaml").read_text(encoding="utf-8")
         match = re.search(r"^version:\s*(\S+)\s*$", meta_text, re.MULTILINE)

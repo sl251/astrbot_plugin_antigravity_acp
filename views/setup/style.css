@@ -33,6 +33,7 @@
   --running: #16a34a;
   --running-soft: rgba(0, 200, 83, 0.12);
   --paused: #d97706;
+  --on-warning: #211500;
   --paused-soft: rgba(255, 193, 7, 0.18);
   --danger: var(--astrbot-color-error, #e53935);
   --danger-soft: rgba(244, 67, 54, 0.11);
@@ -138,7 +139,7 @@
   color-scheme: light;
   --primary: #3c96ca;
   --primary-hover: #2f86bd;
-  --on-primary: #ffffff;
+  --on-primary: #080f15;
   --bg: #ffffff;
   --surface: #ffffff;
   --surface-subtle: #f6f8fa;
@@ -173,7 +174,7 @@
   color-scheme: dark;
   --primary: #5ba4d4;
   --primary-hover: #4a95c4;
-  --on-primary: #ffffff;
+  --on-primary: #080f15;
   --bg: #1a1a1a;
   --surface: #242424;
   --surface-subtle: #1f1f1f;
@@ -1398,10 +1399,18 @@ h2 {
 .quota-bucket-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
   min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.quota-bucket-title .badge {
+  max-width: 100%;
+  white-space: normal;
 }
 
 .quota-pct {
@@ -1526,7 +1535,7 @@ h2 {
 
 .seg-btn.is-active.is-danger {
   background: var(--paused);
-  color: #ffffff;
+  color: var(--on-warning);
 }
 
 /* 每日用量与热力图 */
@@ -1940,13 +1949,7 @@ h2 {
   padding-top: 4px;
 }
 
-/* 管理员指令帮助弹窗 */
-.modal-card-wide {
-  max-width: 620px;
-  max-height: 85vh;
-  overflow-y: auto;
-}
-
+/* 管理员指令列表 */
 .commands-list {
   display: flex;
   flex-direction: column;
@@ -2293,17 +2296,20 @@ select:focus {
 
 .copy-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
 }
 
 .copy-row input {
-  flex: 1;
+  flex: 1 1 10rem;
+  min-width: 0;
   font: 12.5px/1.4 var(--font-mono);
 }
 
 .copy-row button {
-  flex-shrink: 0;
+  max-width: 100%;
+  white-space: normal;
 }
 
 .auth-box {
@@ -2418,10 +2424,23 @@ code {
 .modal-card {
   width: 100%;
   max-width: 460px;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-card-wide {
+  max-width: 620px;
+}
+
+body.has-modal {
+  overflow: hidden;
 }
 
 .modal-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 8px;
