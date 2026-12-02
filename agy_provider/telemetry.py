@@ -306,6 +306,7 @@ class TurnMeter:
         self.no_fallback = False
         self.builtin_used = False
         self.builtin_observed = False
+        self.auto_builtin_possible = False
         self.tool_calls: int = 0
         self.request_sent: bool = False
         self.rpc_stage = "idle"
@@ -319,6 +320,8 @@ class TurnMeter:
         if client is None:
             return
         self.request_sent = self.request_sent or getattr(client, "prompt_sent", False)
+        if getattr(client, "auto_builtin_possible", False):
+            self.auto_builtin_possible = True
         stage = getattr(client, "stage", "idle")
         self.rpc_stage = stage if stage in {
             "idle", "initialize", "session/new", "session/set_config_option", "session/prompt", "rpc"
@@ -355,9 +358,19 @@ class TurnMeter:
                 self.body_seen = True
                 self.body_streamed |= streaming
 
+    def mark_auto_builtin_possible(self) -> None:
+        """同步标记自动放行的内置搜索可能已触发，避免异步清理前漏锁防重放。"""
+        self.auto_builtin_possible = True
+
     @property
     def replay_blocked(self):
-        return self.body_seen or self.tool_handed_off or self.tool_result_supplied or self.builtin_used
+        return (
+            self.body_seen
+            or self.tool_handed_off
+            or self.tool_result_supplied
+            or self.builtin_used
+            or self.auto_builtin_possible
+        )
 
     def observe_output(self, *, has_output: bool) -> None:
         """Record whether this turn produced any body text, thought, or tool call."""
@@ -442,7 +455,7 @@ class TurnMeter:
 
         fallback_reason = None
         if status in {"error", "short_circuited"}:
-            if self.builtin_observed:
+            if self.builtin_observed or self.auto_builtin_possible:
                 fallback_reason = "builtin_observed"
             elif self.builtin_used:
                 fallback_reason = "builtin_grant"

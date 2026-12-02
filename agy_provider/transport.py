@@ -88,7 +88,7 @@ class _AgentTextGuard:
                     marker.startswith(line.lstrip()) or (candidate == marker)
                     for marker in self.markers
                 )
-                if not newline and not final and possible:
+                if not newline and not final and possible and len(line.encode()) <= 4096:
                     self.pending = line
                     break
             output.append(line + newline)
@@ -104,6 +104,15 @@ class _AgentTextGuard:
         if before_tool:
             self.retries.begin_segment()
         return tail
+
+
+def image_capability(capabilities):
+    if not isinstance(capabilities, dict):
+        raise AgyError("PROTOCOL", "ACP 能力声明必须是对象。")
+    prompt = capabilities.get("promptCapabilities", {})
+    if not isinstance(prompt, dict) or type(prompt.get("image", False)) is not bool:
+        raise AgyError("PROTOCOL", "ACP 图片能力声明无效。")
+    return prompt.get("image", False)
 
 
 class AcpClient:
@@ -126,6 +135,10 @@ class AcpClient:
         self.active = False
         self.output_bytes = 0
         self.closed = False
+        self.tree_stopped = False
+        self.reusable = True
+        self.auto_builtin_possible = False
+        self.on_auto_builtin = None
         self.initialized = False
         self.verified_read = False
         self.close_lock = asyncio.Lock()
@@ -177,13 +190,14 @@ class AcpClient:
                 },
                 self.settings.startup_timeout,
             )
-            if result.get("protocolVersion") != 1:
+            if type(result.get("protocolVersion")) is not int or result["protocolVersion"] != 1:
                 raise AgyError("PROTOCOL", "AGY 未协商 ACP v1。")
             agent = result.get("agentInfo")
             self.verified_read = (isinstance(agent, dict) and agent.get("name") == "Antigravity ACP Server"
                                   and supports_read(agent.get("version")))
+            self.capabilities = result.get("agentCapabilities", {})
+            image_capability(self.capabilities)
             self.initialized = True
-            self.capabilities = result.get("agentCapabilities") or {}
         except BaseException:
             await self.close()
             raise
@@ -484,7 +498,8 @@ class AcpClient:
             name = broker.snapshot.notification_name(call.get("name"))
             observed = broker.notifications.get(ident)
             if (name is None or not observed or observed[0] != name
-                    or observed[1] not in ("pending", "in_progress")):
+                    or observed[1] not in ("pending", "in_progress")
+                    or not broker.permission_args_match(ident, call)):
                 return None
         options = params.get("options")
         if not isinstance(options, list):
@@ -578,11 +593,12 @@ class AcpClient:
             self._record_usage(err.get("data"), "acp_error")
 
     def _current_update(self, params: object) -> bool:
-        return (
-            isinstance(params, dict)
-            and params.get("sessionId") == self.session_id
-            and self.active
-        )
+        if not isinstance(params, dict) or params.get("sessionId") != self.session_id:
+            return False
+        if self.prompt_terminal:
+            self.reusable = False
+            return False
+        return self.active
 
     def _on_available_commands(self, sid: object, entries: object) -> None:
         if not isinstance(sid, str) or not sid or not isinstance(entries, list):
@@ -619,6 +635,17 @@ class AcpClient:
             return
         if not self._current_update(params):
             return
+        if not isinstance(kind, str):
+            raise AgyError("PROTOCOL", "ACP 通知类型无效。")
+        if kind in ("tool_call", "tool_call_update"):
+            ident = update.get("toolCallId")
+            if update.get("name") == "search_web" or (
+                isinstance(ident, str) and self.tool_broker is not None
+                and ident in self.tool_broker.search_seen
+            ):
+                self.auto_builtin_possible = True
+                if self.on_auto_builtin is not None:
+                    self.on_auto_builtin()
         if self._record_usage(update, "acp_update") or self._record_usage(params, "acp_update"):
             try:
                 self.events.put_nowait(
@@ -690,6 +717,7 @@ class AcpClient:
         self.permission_denial_count = 0
         self.terminal_reason = None
         self.active = True
+        self.auto_builtin_possible = False
         if self.tool_broker is not None:
             self.tool_broker.turn_active = True
         self.prompt_terminal = False
@@ -757,7 +785,9 @@ class AcpClient:
                     if result.get("error") is not None:
                         self._record_usage(result.get("error"), "acp_error")
                         raise self._diagnose(remote_error(result["error"]))
-                    if result.get("stopReason") in {
+                    if not isinstance(reason, str):
+                        raise AgyError("PROTOCOL", "ACP 终态缺少有效的 stopReason。")
+                    if reason in {
                         "error",
                         "failed",
                         "failure",
@@ -816,16 +846,12 @@ class AcpClient:
 
     async def close(self) -> None:
         async with self.close_lock:
-            if self.closed:
-                # A failed OS stop still owns the process and its pool slot.
-                if self.proc and self.proc.returncode is None:
-                    await stop_process(self.proc)
-                return
             self.closed = True
             self._fail(AgyError("CLOSED", "AGY 会话已关闭。"))
             try:
-                if self.proc:
+                if self.proc and not self.tree_stopped:
                     await stop_process(self.proc)
+                    self.tree_stopped = True
             finally:
                 tasks = [task for task in (self.reader, self.stderr_reader) if task]
                 for task in tasks:

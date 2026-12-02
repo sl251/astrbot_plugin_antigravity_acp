@@ -732,7 +732,7 @@ def _quoted(tag, payload):
     return f"<{tag}>\n{body}\n</{tag}>"
 
 
-def prompt_blocks(messages, budget):
+def prompt_blocks(messages, budget, *, protected_tool=None):
     """Keep the current question/attachments intact. Quote tool results as data."""
     if all(isinstance(m["content"], str) and not m.get("tool_calls")
            and m["role"] != "tool" for m in messages) and messages[-1]["role"] == "user":
@@ -770,6 +770,12 @@ def prompt_blocks(messages, budget):
         return _quoted("astrbot_history", {"omitted_messages": cut, "messages": history[cut:]}) + "\n\n"
 
     cuts = [0, *(i for i in range(1, len(history)) if history[i]["role"] == "user"), len(history)]
+    if protected_tool is not None:
+        # 当前交换可有多个结果，保留整组 assistant 调用及其后的标注、总结提示。
+        start = protected_tool - 1
+        while start > 0 and messages[start]["role"] == "tool":
+            start -= 1
+        cuts = sorted({cut for cut in cuts if cut <= start} | {min(start, len(history))})
     low, high = 0, len(cuts) - 1
     best = None
     while low <= high:

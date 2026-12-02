@@ -109,6 +109,23 @@ async def spawn(
         ) from None
 
 
+async def _join_owned(task):
+    """Finish a resource transition before delivering even repeated cancellation."""
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception:
+            break
+    try:
+        return task.result()
+    finally:
+        if cancelled is not None:
+            raise cancelled
+
+
 async def stop_process(proc: asyncio.subprocess.Process) -> None:
     # Session/client close can drop their last process reference on cancellation.
     # Shield the *entire* shutdown, including Windows taskkill, and keep owning it
@@ -161,13 +178,18 @@ async def _stop_process(proc: asyncio.subprocess.Process) -> None:
                 creationflags=0x08000000,
             )
             try:
-                await asyncio.wait_for(killer.wait(), 5)
+                status = await asyncio.wait_for(killer.wait(), 5)
             except TimeoutError:
                 killer.kill()
                 await killer.wait()
+                raise AgyError("TRANSPORT", "Windows 进程树回收超时。") from None
+            # taskkill 的 128 表示未找到指定进程；只在前端确已退出时接受。
+            if status != 0 and not (status == 128 and proc.returncode is not None):
+                raise AgyError("TRANSPORT", "Windows 进程树回收失败。")
         except OSError:
             if proc.returncode is None:
                 proc.kill()
+            raise AgyError("TRANSPORT", "Windows 进程树回收不可用。") from None
     try:
         await asyncio.wait_for(proc.wait(), 3)
     except TimeoutError:
@@ -384,15 +406,15 @@ async def discover(settings: Settings, *, refresh: bool = False) -> LaunchInfo:
 
 async def _discover_flags(settings: Settings, binary: str, identity: tuple) -> LaunchInfo:
     env = build_child_env(settings)
-    outputs = await asyncio.gather(
-        capture([binary, "--version"], settings.startup_timeout, env=env),
-        capture([binary, "acp", "--help"], settings.startup_timeout, env=env),
-        return_exceptions=True,
-    )
-    for output in outputs:
-        if isinstance(output, BaseException):
-            raise output
-    version, acp_help = outputs
+    probes = [asyncio.create_task(capture(args, settings.startup_timeout, env=env))
+              for args in ([binary, "--version"], [binary, "acp", "--help"])]
+    try:
+        version, acp_help = await asyncio.gather(*probes)
+    finally:
+        for probe in probes:
+            if not probe.done() and not probe.cancelling():
+                probe.cancel()
+        await _join_owned(asyncio.gather(*probes, return_exceptions=True))
     help_text = acp_help
     required = ("--gemini-dir", "--app-data-dir")
     if any(flag not in help_text for flag in required) or (

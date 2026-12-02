@@ -61,6 +61,7 @@ def cleanup_stale_dirs(
     root: Path,
     *,
     active_names: set[str] | frozenset[str] = frozenset(),
+    stop=None,
     min_age_seconds: float = 3600.0,
     now: float | None = None,
 ) -> int:
@@ -75,6 +76,8 @@ def cleanup_stale_dirs(
     except OSError:
         return 0
     for entry in entries:
+        if stop is not None and stop.is_set():
+            break
         try:
             if not entry.is_dir(follow_symlinks=False):
                 continue
@@ -89,6 +92,8 @@ def cleanup_stale_dirs(
                 except OSError:
                     continue
                 for sub in sub_entries:
+                    if stop is not None and stop.is_set():
+                        return removed
                     try:
                         if (
                             sub.is_dir(follow_symlinks=False)

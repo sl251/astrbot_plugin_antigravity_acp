@@ -5,7 +5,8 @@ import re
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from weakref import WeakSet
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from astrbot.api import logger
 from .builtin_tools import BuiltinDenied, is_known_builtin, supports_read
 from .config import Settings
 from .errors import AgyError, classified_error
-from .failure_guard import FailureGuard
+from .failure_guard import FailureGuard, ProbeLease
 from .messages import (
     TRANSIENT_SYSTEM_NOTICE,
     ConversationInput,
@@ -27,12 +28,18 @@ from .messages import (
 from .models import catalog, select
 from .paths import remove_tree_robust, windows_long_path
 from .process import (
-    LaunchInfo, allocate_home, cli_changed, configured_binary_identity,
-    discover, launch_args, populate_home,
+    LaunchInfo,
+    _join_owned,
+    allocate_home,
+    cli_changed,
+    configured_binary_identity,
+    discover,
+    launch_args,
+    populate_home,
 )
 from .telemetry import TelemetryTracker, TurnMeter
-from .tools import ToolBroker, ToolSnapshot
-from .transport import AcpClient, Event
+from .tools import ToolBroker, ToolSnapshot, result_text_bytes
+from .transport import AcpClient, Event, image_capability
 
 _UNSET = object()
 
@@ -141,7 +148,7 @@ def classify_rebuild(
         if not temporary and not tombstone:
             reasons.append("runtime_restart" if incoming else "cold_start")
     else:
-        if not getattr(client, "alive", False):
+        if not getattr(client, "alive", False) or not getattr(client, "reusable", True):
             reasons.append("process_dead")
         if (
             getattr(session, "system_hash", "") != request.system_hash
@@ -229,23 +236,6 @@ class TimedOutTool:
     transient_hash: str
 
 
-async def _join_owned(task):
-    """Finish a resource transition before delivering even repeated cancellation."""
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-        except Exception:
-            break
-    try:
-        return task.result()
-    finally:
-        if cancelled is not None:
-            raise cancelled
-
-
 @dataclass
 class Session:
     client: AcpClient | None = None
@@ -324,6 +314,9 @@ class Session:
             self.cli_identity = None
 
 
+BACKGROUND_RUNTIMES = set()
+
+
 class Runtime:
     def __init__(self, settings: Settings, root: Path, *, clock=time.monotonic):
         self.settings = settings
@@ -334,12 +327,16 @@ class Runtime:
         # Each cold waiter may claim one retiring slot. None means the close
         # finished and that slot is reserved until admission or cancellation.
         self.reservations: dict[str, str | None] = {}
+        self.reservation_owners = {}
         self.active_leases = 0
         self.shutdown: asyncio.Task | None = None
         self.callers = 0
+        self.entry_changed = asyncio.Event()
+        self.delivered_signals = WeakSet()
         self.stopped = False
         self.info_lock = asyncio.Lock()
-        self.models_lock = asyncio.Lock()
+        self.model_refresh = None
+        self.model_refresh_acquired = None
         self.model_cache: list[str] = []
         self.model_cache_time = 0.0
         self.model_cache_identity = None
@@ -354,6 +351,37 @@ class Runtime:
             cost_log_enabled=settings.cost_log_enabled, clock=clock
         )
         self.failure_guard = FailureGuard(clock=clock)
+
+    @contextmanager
+    def waiting(self):
+        if self.callers >= self.settings.max_pending:
+            raise AgyError("BUSY", "AGY 等待队列已满，请稍后再试。")
+        self.callers += 1
+        try:
+            yield
+        finally:
+            self.callers -= 1
+
+    def notify_entries(self):
+        self.entry_changed.set()
+        self.entry_changed = asyncio.Event()
+
+    def release_entry(self, key, owner):
+        if self.entry_locks.get(key) is owner:
+            del self.entry_locks[key]
+            self.notify_entries()
+
+    async def acquire_entry(self, key, signal, wait):
+        while True:
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用或重新加载。")
+            turn = self.turns.get(key)
+            if key not in self.entry_locks and (turn is None or turn.signal is signal):
+                owner = self.entry_locks[key] = object()
+                return owner
+            with self.waiting():
+                changed = turn.done_event if turn is not None and turn.signal is not signal else self.entry_changed
+                await wait(changed.wait(), signal)
 
     def pool_stats(self) -> dict[str, int]:
         owned = [*self.sessions.values(), *(s for s, _ in self.retiring.values())]
@@ -386,18 +414,26 @@ class Runtime:
         async def close():
             try:
                 await session.close()
-            except Exception:
+            except BaseException:
+                async with self.pool:
+                    for target, victim in list(self.reservations.items()):
+                        if victim == key:
+                            del self.reservations[target]
+                            self.reservation_owners.pop(target, None)
+                    self.pool.notify_all()
                 # Keep the slot and path for a later sweep or shutdown retry.
                 logger.error("AGY 会话回收失败，将重试。")
                 raise
             async with self.pool:
                 del self.retiring[key]
+                self._unregister_idle_runtime()
                 for target, victim in self.reservations.items():
                     if victim == key:
                         self.reservations[target] = None
                         break
                 self.pool.notify_all()
 
+        BACKGROUND_RUNTIMES.add(self)
         self.sessions.pop(key, None)
         task = asyncio.create_task(close(), name="agy:retire-session")
         self.retiring[key] = (session, task)
@@ -422,8 +458,8 @@ class Runtime:
         self.reservations[key] = old_key
         return True
 
-    async def _reserve(self, key: str, deadline: float) -> Session:
-        claimed = False
+    async def _reserve(self, key: str, deadline: float, temporary=False) -> Session:
+        owner = object()
         async with self.pool:
             try:
                 while True:
@@ -431,11 +467,11 @@ class Runtime:
                         raise AgyError("CLOSED", "插件已停用或重新加载。")
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError
-                    if self.sweeper is None:
-                        self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
+                    claimed = self.reservation_owners.get(key) is owner
                     if (self.active_leases >= self.settings.max_concurrent
                             or key in self.retiring or (not claimed and key in self.reservations)):
-                        await self.pool.wait()
+                        with self.waiting():
+                            await self.pool.wait()
                         continue
                     session = self.sessions.get(key)
                     if session is None:
@@ -445,20 +481,25 @@ class Runtime:
                         if slot_ready or held < self.settings.max_sessions:
                             session = self.sessions[key] = Session()
                         elif not claimed:
-                            claimed = self._claim_retiring_slot(key)
+                            if self.callers < self.settings.max_pending and self._claim_retiring_slot(key):
+                                self.reservation_owners[key] = owner
                     if session is not None and not session.busy:
+                        if not temporary and self.sweeper is None:
+                            BACKGROUND_RUNTIMES.add(self)
+                            self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
                         self.active_leases += 1
                         session.busy = True
                         return session
-                    await self.pool.wait()
+                    with self.waiting():
+                        await self.pool.wait()
             finally:
-                if claimed:
+                if self.reservation_owners.get(key) is owner:
+                    del self.reservation_owners[key]
                     del self.reservations[key]
                     self.pool.notify_all()
 
     async def _release(self, key: str, session: Session, temporary: bool) -> None:
         async with self.pool:
-            self.callers -= 1
             self.active_leases -= 1
             session.busy = False
             session.used_at = time.monotonic()
@@ -479,26 +520,17 @@ class Runtime:
     async def lease(self, key: str, temporary: bool, *, deadline: float | None = None):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
-        if self.callers >= self.settings.max_pending + self.settings.max_concurrent:
-            raise AgyError("BUSY", "AGY 等待队列已满，请稍后再试。")
-        self.callers += 1
-        session = None
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         try:
-            loop = asyncio.get_running_loop()
-            if deadline is None:
-                deadline = loop.time() + self.settings.queue_timeout
-            try:
-                async with asyncio.timeout_at(deadline):
-                    session = await self._reserve(key, deadline)
-            except TimeoutError:
-                raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
-            try:
-                yield session
-            finally:
-                await _join_owned(asyncio.create_task(self._release(key, session, temporary)))
+            async with asyncio.timeout_at(deadline):
+                session = await self._reserve(key, deadline, temporary)
+        except TimeoutError:
+            raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
+        try:
+            yield session
         finally:
-            if session is None:
-                self.callers -= 1
+            await _join_owned(asyncio.create_task(self._release(key, session, temporary)))
 
     async def open(
         self,
@@ -569,6 +601,7 @@ class Runtime:
                 session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
                 if read_allowed and session.client.verified_read:
                     session.broker.read_workspace = session.home / "workspace"
+                session.broker.client = session.client
                 session.broker.audit_sink = self.record_tool_outcome
                 if has_mcp:
                     servers = [await session.broker.start()]
@@ -593,24 +626,79 @@ class Runtime:
     async def get_models(self) -> list[str]:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
-        async with self.models_lock:
-            identity = configured_binary_identity(self.settings)
-            if (identity is not None and identity == self.model_cache_identity
-                    and self.model_cache and time.monotonic() - self.model_cache_time < 300):
-                return list(self.model_cache)
+        # 创建和发布在途任务之间没有挂起点。queue_timeout 仅约束租约排队阶段，不截断启动握手。
+        identity = configured_binary_identity(self.settings)
+        if (
+            identity is not None
+            and identity == self.model_cache_identity
+            and self.model_cache
+            and time.monotonic() - self.model_cache_time < 300
+        ):
+            return list(self.model_cache)
+        if identity != self.model_cache_identity:
             self.model_cache = []
             self.model_cache_identity = None
-            async with self.lease(uuid.uuid4().hex, temporary=True) as session:
-                result = await self.open(session, "")
-                models = catalog(result)
-                identity = session.cli_identity
-            if identity is not None and identity != configured_binary_identity(self.settings):
-                raise cli_changed()
-            if identity is not None:
-                self.model_cache = models
-                self.model_cache_identity = identity
-                self.model_cache_time = time.monotonic()
-            return list(models)
+        if self.model_refresh is None:
+            BACKGROUND_RUNTIMES.add(self)
+            acquired = asyncio.Event()
+            self.model_refresh_acquired = acquired
+            self.model_refresh = asyncio.create_task(self._refresh_models(acquired))
+            self.model_refresh.add_done_callback(self._models_done)
+        refresh_task = self.model_refresh
+        acquired = self.model_refresh_acquired
+        if acquired is not None and not acquired.is_set() and not refresh_task.done():
+            wait_acquired = asyncio.create_task(acquired.wait())
+            try:
+                async with asyncio.timeout(self.settings.queue_timeout):
+                    await asyncio.wait(
+                        (wait_acquired, refresh_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+            except TimeoutError:
+                raise AgyError("BUSY", "等待模型目录刷新排队超时。") from None
+            finally:
+                wait_acquired.cancel()
+                await asyncio.gather(wait_acquired, return_exceptions=True)
+        models, result_identity = await asyncio.shield(refresh_task)
+        if self.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        if (
+            result_identity is not None
+            and result_identity != configured_binary_identity(self.settings)
+        ):
+            self.model_cache = []
+            self.model_cache_identity = None
+            raise cli_changed()
+        return list(models)
+
+    def _models_done(self, task):
+        if not task.cancelled():
+            task.exception()
+        if self.model_refresh is task:
+            self.model_refresh = None
+            self.model_refresh_acquired = None
+        self._unregister_idle_runtime()
+
+    def _unregister_idle_runtime(self):
+        if self.sweeper is None and not self.retiring and self.model_refresh is None:
+            BACKGROUND_RUNTIMES.discard(self)
+
+    async def _refresh_models(self, acquired: asyncio.Event | None = None):
+        async with self.lease(uuid.uuid4().hex, temporary=True) as session:
+            if acquired is not None:
+                acquired.set()
+            result = await self.open(session, "")
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            models = catalog(result)
+            identity = session.cli_identity
+        if identity is not None and identity != configured_binary_identity(self.settings):
+            raise cli_changed()
+        if identity is not None:
+            self.model_cache = models
+            self.model_cache_identity = identity
+            self.model_cache_time = time.monotonic()
+        return models, identity
 
     async def stream(
         self,
@@ -625,7 +713,7 @@ class Runtime:
         logical_request_id: str | None = None,
         request_fingerprint: str | None = None,
         continuation: bool = False,
-        claimed_half_open: tuple[str, str] | None = None,
+        claimed_half_open: ProbeLease | None = None,
         allow_builtins: bool = False,
         host_signal: asyncio.Event | None = None,
         finalizing: bool = False,
@@ -666,7 +754,6 @@ class Runtime:
                         "TOOL_TIMEOUT", "原工具执行已超时，迟到结果已失效或与原工具轮不匹配。",
                         no_retry=True, no_fallback=True,
                     )
-                session.broker.check_result(request.messages[tail.tool_index]["content"])
             elif finalizing and host_signal is not None and tail is not None:
                 # Accept only one closed exchange appended to the completed
                 # no-tool finalization of this live host run, as quoted history.
@@ -679,6 +766,15 @@ class Runtime:
                     or tail.call_id in self.tool_outcomes
                 ):
                     raise AgyError("TOOL_STALE", "无工具收尾已过期或历史不匹配，拒绝旧工具结果。")
+            protected_tail = tail
+            if finalizing and tail is None:
+                protected_tail = tool_continuation_tail(request.messages[:-1], allow_historical=True)
+            if (late_tool_result or finalizing) and protected_tail is not None:
+                index = protected_tail.tool_index
+                annotations = request.messages[index + 1]["content"] if protected_tail.has_images else None
+                result_text_bytes(request.messages[index]["content"], annotations,
+                                  session.broker.result_bytes if late_tool_result else 0,
+                                  self.settings.tool_result_bytes)
             session.finalization_signal = None
             session.timed_out_tool = None
             completed = False
@@ -698,7 +794,8 @@ class Runtime:
                         continuation=continuation,
                     )
                     if not check.allowed:
-                        self.failure_guard.release_probe(claimed_half_open)
+                        if claimed_half_open:
+                            claimed_half_open.release()
                         claimed_half_open = None
                         local_meter.origin_turn_id = check.origin_turn_id
                         local_meter.finish(status="short_circuited", error_code="EMPTY")
@@ -737,7 +834,8 @@ class Runtime:
                 else:
                     turn_index = 1
                     prompt, omitted = prompt_blocks(
-                        request.messages, self.settings.history_bytes
+                        request.messages, self.settings.history_bytes,
+                        protected_tool=protected_tail.tool_index if protected_tail and (late_tool_result or finalizing) else None,
                     )
                     sent_start = omitted
                     replay_bytes = sum(
@@ -813,19 +911,20 @@ class Runtime:
                 assert session.client
                 if any(
                     p.get("type") == "image" for p in prompt
-                ) and not session.client.capabilities.get("promptCapabilities", {}).get(
-                    "image"
-                ):
+                ) and not image_capability(session.client.capabilities):
                     raise AgyError(
                         "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
                     )
-                if session.broker:
+                client, broker = session.client, session.broker
+                client.on_auto_builtin = local_meter.mark_auto_builtin_possible
+                if broker:
                     session.broker.count = 0
                     session.broker.result_bytes = 0
                     session.broker.notifications.clear()
                     session.broker.read_calls.clear()
                     session.broker.read_args.clear()
                     session.broker.search_calls.clear()
+                    session.broker.search_args.clear()
                     session.broker.on_builtin_call = local_meter.record_builtin_call
                 text_parts = []
                 # Reset before a reused client's next turn, including errors
@@ -835,7 +934,7 @@ class Runtime:
                 turn = tool_events(session.client, prompt, session.broker)
                 try:
                     async for event in turn:
-                        local_meter.observe_client(session.client)
+                        local_meter.observe_client(client)
                         if event.kind == "usage":
                             payload = event.result or {}
                             local_meter.observe_usage(
@@ -857,6 +956,8 @@ class Runtime:
                             reason = result.get("stopReason")
                             if reason == "cancelled":
                                 raise AgyError("CANCELLED", "AGY 取消了本轮请求。")
+                            if not isinstance(reason, str):
+                                raise AgyError("PROTOCOL", "ACP 终态原因类型无效。")
                             if reason not in {"end_turn", "max_tokens"}:
                                 raise AgyError(
                                     "STOP",
@@ -930,7 +1031,8 @@ class Runtime:
                             )
                             if provider_id:
                                 self.failure_guard.record_success((provider_id, model))
-                            claimed_half_open = None
+                            if claimed_half_open:
+                                claimed_half_open.consume()
                             completed = True
                             local_meter.finish(status="ok")
                             event = Event("done", text=answer, result=result)
@@ -948,27 +1050,31 @@ class Runtime:
                 raise
             finally:
                 if generation_started:
-                    local_meter.observe_client(session.client)
-                    if session.broker:
-                        session.broker.on_builtin_call = None
-                        session.broker.read_calls.clear()
-                        session.broker.read_args.clear()
-                        session.broker.search_calls.clear()
+                    client.on_auto_builtin = None
+                    local_meter.observe_client(client)
+                    local_meter.auto_builtin_possible |= getattr(client, "auto_builtin_possible", False)
+                    if broker:
+                        broker.on_builtin_call = None
+                        broker.read_calls.clear()
+                        broker.read_args.clear()
+                        broker.search_calls.clear()
+                        broker.search_args.clear()
                 # Partial/cancelled turns never become a reusable history prefix.
                 short_circuited = (
                     isinstance(failure_exc, AgyError) and failure_exc.no_retry
                     and not local_meter.request_sent
                 )
                 if short_circuited:
-                    self.failure_guard.release_probe(claimed_half_open)
+                    if claimed_half_open:
+                        claimed_half_open.release()
                 elif not completed:
                     latest_usage = (
-                        getattr(session.client, "latest_usage", None)
+                        getattr(client, "latest_usage", None)
                         if generation_started and local_meter.request_sent else None
                     )
                     if latest_usage is not None:
                         latest_source = (
-                            getattr(session.client, "latest_usage_source", None)
+                            getattr(client, "latest_usage_source", None)
                             or "acp_error"
                         )
                         local_meter.observe_usage(
@@ -1030,8 +1136,10 @@ class Runtime:
                             quota_ttl=self.settings.quota_cooldown,
                             continuation=continuation,
                         )
-                    else:
-                        self.failure_guard.release_probe(claimed_half_open)
+                        if claimed_half_open:
+                            claimed_half_open.consume()
+                    elif claimed_half_open:
+                        claimed_half_open.release()
                     local_meter.observe_output(
                         has_output=output_seen or local_meter.tool_calls > 0
                     )
@@ -1062,6 +1170,7 @@ class Runtime:
 
     async def close(self) -> None:
         self.stopped = True
+        self.notify_entries()
         if self.shutdown is not None and self.shutdown.done():
             if self.shutdown.cancelled() or self.shutdown.exception() is not None:
                 self.shutdown = None
@@ -1072,6 +1181,9 @@ class Runtime:
     async def _shutdown(self) -> None:
         async with self.pool:
             self.pool.notify_all()
+        if self.model_refresh:
+            self.model_refresh.cancel()
+            await asyncio.gather(self.model_refresh, return_exceptions=True)
         if self.sweeper:
             self.sweeper.cancel()
             await asyncio.gather(self.sweeper, return_exceptions=True)
@@ -1089,6 +1201,7 @@ class Runtime:
         for result in (*turn_results, *results):
             if isinstance(result, BaseException):
                 raise result
+        BACKGROUND_RUNTIMES.discard(self)
         try:
             self.root.rmdir()
         except OSError:

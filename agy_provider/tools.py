@@ -189,6 +189,41 @@ def validate_schema(schema, depth=0):
         raise AgyError("TOOL_SCHEMA", "工具 schema uniqueItems 无效。")
 
 
+def _schema_key(value):
+    """仅用于 schema 的 JSON 等价关系，历史指纹仍使用原序列化。"""
+    if isinstance(value, dict):
+        return (dict, frozenset((k, _schema_key(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return (list, tuple(map(_schema_key, value)))
+    if type(value) in (float, int):
+        return (int, value)
+    return (type(value), value)
+
+
+def result_text_bytes(content, attachments, used, limit):
+    if not isinstance(content, str):
+        raise AgyError("TOOL_RESULT", "仅支持宿主文本/JSON文本工具结果。")
+    validate_json(content, "TOOL_RESULT")
+    size = len(content.encode())
+    for part in attachments or ():
+        if isinstance(part, dict) and part.get("type") == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise AgyError("TOOL_RESULT", "工具图片标注无效。")
+            validate_json(text, "TOOL_RESULT")
+            size += len(text.encode())
+    if used + size > limit or len(json.dumps(content, ensure_ascii=False).encode()) > 15 * FRAME_LIMIT:
+        raise AgyError("TOOL_RESULT_LIMIT", "工具文本结果超过本轮总字节预算。")
+    return size
+
+
+def _args_key(frame):
+    keys = [digest(frame[k]) for k in ("args", "rawInput") if k in frame]
+    if len(set(keys)) > 1:
+        raise AgyError("TOOL_PROTOCOL", "工具通知参数不一致。")
+    return keys[0] if keys else None
+
+
 def validate(value, schema, depth=0):
     def invalid():
         raise AgyError("TOOL_ARGUMENTS", "工具参数不满足完整 schema。")
@@ -201,7 +236,7 @@ def validate(value, schema, depth=0):
         "object": isinstance(value, dict),
         "array": isinstance(value, list),
         "string": isinstance(value, str),
-        "integer": type(value) is int,
+        "integer": type(value) is int or (type(value) is float and value.is_integer()),
         "number": type(value) is int or (type(value) is float and math.isfinite(value)),
         "boolean": type(value) is bool,
         "null": value is None,
@@ -210,9 +245,9 @@ def validate(value, schema, depth=0):
     types = types if isinstance(types, list) else [types]
     if types and not any(matches.get(t, False) for t in types):
         invalid()
-    if "enum" in schema and digest(value) not in [digest(v) for v in schema["enum"]]:
+    if "enum" in schema and _schema_key(value) not in map(_schema_key, schema["enum"]):
         invalid()
-    if "const" in schema and digest(value) != digest(schema["const"]):
+    if "const" in schema and _schema_key(value) != _schema_key(schema["const"]):
         invalid()
     for keyword in ("anyOf", "oneOf", "allOf"):
         if keyword not in schema:
@@ -245,7 +280,7 @@ def validate(value, schema, depth=0):
     elif isinstance(value, list):
         for item in value:
             validate(item, schema.get("items", {}), depth + 1)
-        if schema.get("uniqueItems") and len({digest(v) for v in value}) != len(value):
+        if schema.get("uniqueItems") and len(set(map(_schema_key, value))) != len(value):
             invalid()
         low, high = "minItems", "maxItems"
     elif isinstance(value, str):
@@ -356,6 +391,8 @@ class PendingCall:
     created_at: float = 0
     handed_off: asyncio.Event = field(default_factory=asyncio.Event)
     execution_timed_out: bool = False
+    invalidated: bool = False
+    receipt: asyncio.Event | None = None
 
     def wire(self):
         return {"id": self.id, "name": self.name, "arguments": self.arguments}
@@ -393,6 +430,8 @@ class ToolBroker:
         self.search_args = {}
         self.on_builtin_call = None
         self.close_task = None
+        self.client = None
+        self.delivery_uncertain = False
         self.audit_sink = None
         self.transport = BridgeTransport(tcp=os.name == "nt")
 
@@ -435,23 +474,48 @@ class ToolBroker:
             writer.close()
             return
         self.tasks.add(task)
-        work = eof = None
+        work = eof = call = None
+        confirmed = False
+
+        def registered(pending):
+            nonlocal call
+            call = pending
+            call.receipt = asyncio.Event()
+
         try:
             async with asyncio.timeout(self.settings.tool_approval_timeout):
                 request = await self.transport.receive(reader, writer)
-            work = asyncio.create_task(self.dispatch(request))
+            work = asyncio.create_task(self.dispatch(request, registered))
             eof = asyncio.create_task(reader.read(1))
             await asyncio.wait((work, eof), return_when=asyncio.FIRST_COMPLETED)
-            if work.done():
+            if work.done() and not eof.done():
                 try:
                     reply = {"result": await work}
                 except AgyError as exc:
                     reply = {"error": {"code": -32001, "message": exc.code}}
                 writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
                 await asyncio.wait_for(writer.drain(), 2)
+                if call is not None and call.delivered and self.client is not None:
+                    # relay 将完整应答写入 stdout 后才确认，EOF 仍表示交付未知。
+                    confirmed = await asyncio.wait_for(eof, 2) == b"1"
+                else:
+                    confirmed = True
         except (ValueError, OSError, TimeoutError, RecursionError, asyncio.LimitOverrunError):
             pass
         finally:
+            if call is not None:
+                # 在任何 await 之前同步使未确认调用失效，消除连接断开与 dispatch 清理间的交接竞态窗口。
+                if not confirmed:
+                    call.invalidated = True
+                    if not call.delivered:
+                        self.pending.pop(call.id, None)
+                        if not call.future.done():
+                            call.future.cancel()
+                if call.delivered and not confirmed:
+                    self.delivery_uncertain = True
+                    if self.client is not None:
+                        self.client._fail(self.delivery_error())
+                call.receipt.set()
             try:
                 for child in (work, eof):
                     if child:
@@ -468,7 +532,14 @@ class ToolBroker:
             finally:
                 self.tasks.discard(task)
 
-    async def dispatch(self, request):
+    @staticmethod
+    def delivery_error():
+        return AgyError("TOOL_DELIVERY", "已交接工具的回执送达未知。",
+                        no_retry=True, no_fallback=True)
+
+    async def dispatch(self, request, registered=None):
+        if self.delivery_uncertain:
+            raise self.delivery_error()
         if self.closed:
             raise AgyError("CLOSED", "工具会话已结束。")
         if not isinstance(request, dict):
@@ -527,6 +598,8 @@ class ToolBroker:
             copy.deepcopy(arguments),
             asyncio.get_running_loop().create_future(),
         )
+        if registered is not None:
+            registered(call)
         self.pending[call.id] = call
         call.created_at = asyncio.get_running_loop().time()
         delivered = asyncio.create_task(call.handed_off.wait())
@@ -552,12 +625,14 @@ class ToolBroker:
                 "TOOL_TIMEOUT", "宿主审批或工具执行超时；不会自动重放。"
             ) from None
         finally:
-            delivered.cancel()
-            await asyncio.gather(delivered, return_exceptions=True)
-            self.record_outcome(call)
+            # 在首个 await 之前同步标记失效并移除 pending，避免清理期间仍通过 handoff 校验。
+            call.invalidated = True
             self.pending.pop(call.id, None)
             if not call.future.done():
                 call.future.cancel()
+            delivered.cancel()
+            await asyncio.gather(delivered, return_exceptions=True)
+            self.record_outcome(call)
             # Atomic on this event loop: remove only this call, preserving
             # other pending calls and their order after cancellation/timeout.
             retained = []
@@ -568,10 +643,18 @@ class ToolBroker:
             for queued in retained:
                 self.ready.put_nowait(queued)
 
-    def handoff(self, call):
+    def handoff(self, call, client=None):
+        if self.delivery_uncertain:
+            raise self.delivery_error()
+        client = client if client is not None else self.client
+        if client is not None and (not client.alive or not client.active or client.prompt_terminal
+                                   or asyncio.get_running_loop().time() >= client.prompt_deadline):
+            raise AgyError("TOOL_STALE", "原 ACP prompt 已结束，拒绝交接。")
         if (
             self.closed
-            or call.id not in self.pending
+            or not self.turn_active
+            or call.invalidated
+            or self.pending.get(call.id) is not call
             or call.future.done()
             or call.delivered
         ):
@@ -598,7 +681,6 @@ class ToolBroker:
         call.future.set_result({"content": blocks, "isError": False})
 
     def build_result_blocks(self, content, *, attachments: list[dict] | None = None):
-        text_size = self.check_result(content)
         blocks = [{"type": "text", "text": content}]
         if attachments is not None and not isinstance(attachments, list):
             raise AgyError("TOOL_RESULT", "工具附件必须为内容块列表。")
@@ -608,7 +690,6 @@ class ToolBroker:
             if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text = part["text"]
                 validate_json(text, "TOOL_RESULT")
-                text_size += len(text.encode())
                 blocks.append({"type": "text", "text": text})
             elif (
                 part.get("type") == "image"
@@ -621,8 +702,7 @@ class ToolBroker:
                 blocks.append(dict(part))
             else:
                 raise AgyError("TOOL_RESULT", "工具附件块格式无效。")
-        if self.result_bytes + text_size > self.settings.tool_result_bytes:
-            raise AgyError("TOOL_RESULT_LIMIT", "工具文本结果超过本轮总字节预算；不会截断。")
+        text_size = result_text_bytes(content, attachments, self.result_bytes, self.settings.tool_result_bytes)
         # Match the socket reply encoding and reserve space for the MCP envelope.
         wire = json.dumps({"result": {"content": blocks, "isError": False}}, ensure_ascii=False)
         if len(wire.encode()) + 1 > 15 * FRAME_LIMIT:
@@ -630,18 +710,7 @@ class ToolBroker:
         return blocks, text_size
 
     def check_result(self, content):
-        if not isinstance(content, str):
-            raise AgyError("TOOL_RESULT", "仅支持宿主文本/JSON文本工具结果。")
-        validate_json(content, "TOOL_RESULT")
-        size = len(content.encode())
-        if (
-            self.result_bytes + size > self.settings.tool_result_bytes
-            or len(json.dumps(content, ensure_ascii=False).encode()) > 15 * FRAME_LIMIT
-        ):
-            raise AgyError(
-                "TOOL_RESULT_LIMIT", "工具结果超过本轮总字节预算；不会截断。"
-            )
-        return size
+        return result_text_bytes(content, None, self.result_bytes, self.settings.tool_result_bytes)
 
     @property
     def read_ledger_full(self):
@@ -696,8 +765,8 @@ class ToolBroker:
                     or update.get("kind", "search") != "search"
                     or self.search_calls[ident] != "in_progress"
                     or status not in ("in_progress", "completed", "failed")
-                    or ("rawInput" in update and update["rawInput"] != self.search_args[ident])
-                    or ("args" in update and update["args"] != self.search_args[ident])):
+                    or ("rawInput" in update and digest(update["rawInput"]) != self.search_args[ident])
+                    or ("args" in update and digest(update["args"]) != self.search_args[ident])):
                 raise BuiltinDenied(message=SEARCH_ABORTED_NOTICE)
             self.search_calls[ident] = status
             return
@@ -714,7 +783,7 @@ class ToolBroker:
         self.count += 1
         if self.on_builtin_call:
             self.on_builtin_call(observed=True)
-        self.search_args[ident] = args
+        self.search_args[ident] = digest(args)
         if over_budget:
             raise BuiltinDenied("TOOL_BUDGET", "检测到超预算的 CLI 联网搜索，已中止本轮；搜索请求可能已经发出。",
                                 user_notice=SEARCH_ABORTED_NOTICE)
@@ -743,27 +812,50 @@ class ToolBroker:
             raise AgyError("TOOL_PROTOCOL", "工具通知 ID 名称发生变化。")
         if not previous and self.observed_count >= self.settings.tool_max_calls:
             raise AgyError("TOOL_BUDGET", "工具通知超过本轮预算。")
-        status = update.get("status", "in_progress")
+        if previous is None and update.get("sessionUpdate") != "tool_call":
+            raise AgyError("TOOL_PROTOCOL", "缺少初始工具通知。")
+        args_key = _args_key(update)
+        if previous:
+            if update.get("sessionUpdate") == "tool_call":
+                raise AgyError("TOOL_PROTOCOL", "工具通知 ID 重复。")
+            if args_key is not None and previous[2] not in (None, args_key):
+                raise AgyError("TOOL_PROTOCOL", "工具通知参数发生变化。")
+        status = update.get("status", previous[1] if previous else "in_progress")
+        if status not in ("pending", "in_progress", "completed", "failed"):
+            raise AgyError("TOOL_PROTOCOL", "工具通知状态无效。")
         if previous and previous[1] in {"completed", "failed"}:
             return
-        self.notifications[ident] = (name or previous[0], status)
+        self.notifications[ident] = (name or previous[0], status, args_key or (previous[2] if previous else None))
+
+    def permission_args_match(self, ident, call):
+        observed = self.notifications[ident]
+        try:
+            supplied = _args_key(call)
+        except AgyError:
+            return False
+        observed_args = observed[2] if len(observed) >= 3 else None
+        return supplied is None or observed_args is None or observed_args == supplied
 
     async def close(self):
+        if self.close_task is not None and self.close_task.done():
+            if self.close_task.cancelled() or self.close_task.exception() is not None:
+                self.close_task = None
         if self.close_task is None:
             self.closed = True
             self.close_task = asyncio.create_task(
                 self._close(), name="agy:broker-close"
             )
+        closing = self.close_task
         cancelled = None
         while True:
             try:
-                await asyncio.shield(self.close_task)
+                await asyncio.shield(closing)
                 break
             except asyncio.CancelledError as exc:
                 cancelled = cancelled or exc
-                if self.close_task.done():
+                if closing.done():
                     break
-        self.close_task.result()
+        closing.result()
         if cancelled:
             raise cancelled
 
@@ -782,7 +874,8 @@ class ToolBroker:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.server:
             await self.server.wait_closed()
+            self.server = None
         self.transport.token = ""
         if self.directory:
-            directory, self.directory = self.directory, None
-            await asyncio.to_thread(remove_tree_robust, directory)
+            await asyncio.to_thread(remove_tree_robust, self.directory, strict=True)
+            self.directory = self.path = None

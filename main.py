@@ -1,6 +1,9 @@
 """Register only while the plugin is enabled; own no global CLI credentials."""
 
 import asyncio
+import threading
+
+from .agy_provider.process import _join_owned
 import sqlite3
 from copy import deepcopy
 
@@ -84,6 +87,7 @@ class AgyProviderPlugin(Star):
         self.doctor_lock = asyncio.Lock()
         self.doctor_task = None
         self.cleanup_task = None
+        self.cleanup_stop = threading.Event()
         self.stopping = False
         self.setup_service = None
         self.monitor_service = None
@@ -284,15 +288,19 @@ class AgyProviderPlugin(Star):
         # Startup: ProviderManager.initialize follows plugin initialization.
         # Hot reload / re-enable: restore only instances this plugin removed.
         restore_ids = getattr(manager, RESTORE_IDS, set())
+        setattr(manager, RESTORE_IDS, restore_ids)
         for config in list(manager.providers_config):
-            if config.get("id") in restore_ids and config.get("enable"):
+            if not config.get("enable"):
+                restore_ids.discard(config.get("id"))
+            elif config.get("id") in restore_ids:
                 merged = manager.get_merged_provider_config(config)
                 if merged.get("type") == PROVIDER_TYPE:
                     try:
                         await manager.reload(config)
                     except Exception:
                         logger.error("AGY provider 重载失败，请在模型设置重新启用。")
-        setattr(manager, RESTORE_IDS, set())
+                    else:
+                        restore_ids.discard(config["id"])
         sync_current_provider_pointer(manager)
         logger.info(
             "已注册 agy_acp。打开插件详情 → 首次设置，或发送 /agy setup 开始引导。"
@@ -305,8 +313,9 @@ class AgyProviderPlugin(Star):
         self.monitor_service = Monitoring(self.context, self.setup_service.quota)
         self.monitor_service.register()
         active_names = {inst.runtime.root.name for inst in active_instances()}
+        self.cleanup_stop.clear()
         self.cleanup_task = asyncio.create_task(
-            asyncio.to_thread(cleanup_stale_dirs, data_root, active_names=active_names),
+            asyncio.to_thread(cleanup_stale_dirs, data_root, active_names=active_names, stop=self.cleanup_stop),
             name="agy:stale-cleanup",
         )
         if settings.setup_auto_check:
@@ -314,31 +323,65 @@ class AgyProviderPlugin(Star):
 
     async def terminate(self):
         self.stopping = True
+        failures = []
         if self.cleanup_task:
-            self.cleanup_task.cancel()
-            await asyncio.gather(self.cleanup_task, return_exceptions=True)
-            self.cleanup_task = None
+            self.cleanup_stop.set()
+            try:
+                await _join_owned(self.cleanup_task)
+            except Exception as exc:
+                failures.append(exc)
+            finally:
+                self.cleanup_task = None
         if self.monitor_service:
-            await self.monitor_service.close()
+            try:
+                await self.monitor_service.close()
+            except Exception as exc:
+                failures.append(exc)
         if self.setup_service:
-            await self.setup_service.close()
+            try:
+                await self.setup_service.close()
+            except Exception as exc:
+                failures.append(exc)
         if self.doctor_task:
             self.doctor_task.cancel()
             await asyncio.gather(self.doctor_task, return_exceptions=True)
-        if not self.registered:
-            return
-        try:
+            self.doctor_task = None
+        host_detached = True
+        if self.registered:
             manager = self.context.provider_manager
             restore_ids = set(getattr(manager, RESTORE_IDS, set()))
+            setattr(manager, RESTORE_IDS, restore_ids)
             async with manager.reload_lock:
                 for provider_id, provider in list(manager.inst_map.items()):
                     if getattr(provider, "agy_plugin_owner", None) == OWNER:
                         restore_ids.add(provider_id)
-                        await manager.terminate_provider(provider_id)
-            setattr(manager, RESTORE_IDS, restore_ids)
+                        try:
+                            await manager.terminate_provider(provider_id)
+                        except Exception as exc:
+                            failures.append(exc)
+                if any(
+                    getattr(provider, "agy_plugin_owner", None) == OWNER
+                    for provider in manager.inst_map.values()
+                ):
+                    host_detached = False
+        try:
             await terminate_all()
-        finally:
-            stop_diagnostics()
-            uninstall_host_compat()
-            unregister_owned_adapter()
-            self.registered = False
+        except Exception as exc:
+            failures.append(exc)
+        # 宿主路由解除后即清理全局诊断、兼容补丁与 adapter 注册；失败资源继续保留在运行时中供重试。
+        if self.registered and host_detached:
+            try:
+                stop_diagnostics()
+            except Exception as exc:
+                failures.append(exc)
+            try:
+                uninstall_host_compat()
+            except Exception as exc:
+                failures.append(exc)
+            try:
+                unregister_owned_adapter()
+                self.registered = False
+            except Exception as exc:
+                failures.append(exc)
+        if failures:
+            raise ExceptionGroup("AGY 实例卸载未完成，可再次清理。", failures)

@@ -187,7 +187,8 @@ def read_target(call, workspace):
     """仅校验元数据；CLI 仅可在私有会话工作区执行受限顶层文本读取。"""
     args = call.get("rawInput")
     if (workspace is None or call.get("kind") != "read" or not _valid_read_args(args)
-            or call.get("args") != args):
+            or not _valid_read_args(call.get("args"))
+            or read_args_digest(call["args"]) != read_args_digest(args)):
         return None
     raw = args["Path"]
     if not isinstance(raw, str) or len(raw) > 4096:

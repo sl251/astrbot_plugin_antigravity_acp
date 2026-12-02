@@ -385,9 +385,10 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                 broker = ToolBroker(ToolSnapshot(_FakeFuncTool("write_record")), self.settings)
                 call = PendingCall(id="call-w1", name="write_record", arguments={"v": "row-1"},
                                    future=asyncio.get_running_loop().create_future(), created_at=0.0)
+                broker.turn_active = True
                 broker.pending[call.id] = call
                 client = types.SimpleNamespace(
-                    alive=True, prompt_terminal=False,
+                    alive=True, active=True, prompt_terminal=False,
                     prompt_deadline=asyncio.get_running_loop().time() + 60,
                     failure_event=asyncio.Event(), failed=None,
                 )
@@ -451,6 +452,7 @@ class B06SideEffectAndFallbackTests(unittest.IsolatedAsyncioTestCase):
                     broker2 = ToolBroker(ToolSnapshot(_FakeFuncTool("write_record")), self.settings)
                     call2 = PendingCall(id="call-w2", name="write_record", arguments={"v": "row-2"},
                                         future=asyncio.get_running_loop().create_future(), created_at=0.0)
+                    broker2.turn_active = True
                     broker2.pending[call2.id] = call2
                     writes2 = [0]
 

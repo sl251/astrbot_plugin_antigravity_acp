@@ -394,6 +394,49 @@ class MainInitializeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(manager.curr_provider_inst, acp_inst)
 
+    async def test_terminate_collects_cleanup_and_provider_errors_and_unregisters_after_detach(self):
+        main_mod, _ = self._load_main_module()
+        manager = FakeProviderManager()
+        plugin = main_mod.AgyProviderPlugin(
+            self._make_context(manager), config=FakePluginConfig({"setup_auto_check": False})
+        )
+        await plugin.initialize()
+
+        # 注入 1) 失败的 cleanup_task；2) 已从宿主路由解绑但 terminate_all 失败的实例
+        async def boom_cleanup():
+            raise RuntimeError("cleanup boom")
+
+        plugin.cleanup_task = asyncio.create_task(boom_cleanup())
+        await asyncio.sleep(0)
+
+        monitor_closed = False
+        setup_closed = False
+        orig_mon_close = plugin.monitor_service.close
+        orig_setup_close = plugin.setup_service.close
+
+        async def track_mon():
+            nonlocal monitor_closed
+            monitor_closed = True
+            await orig_mon_close()
+
+        async def track_setup():
+            nonlocal setup_closed
+            setup_closed = True
+            await orig_setup_close()
+
+        plugin.monitor_service.close = track_mon
+        plugin.setup_service.close = track_setup
+
+        with patch.object(main_mod, "terminate_all", AsyncMock(side_effect=RuntimeError("runtime boom"))):
+            with self.assertRaises(ExceptionGroup) as ctx:
+                await plugin.terminate()
+        self.assertEqual(len(ctx.exception.exceptions), 2)
+        self.assertTrue(monitor_closed)
+        self.assertTrue(setup_closed)
+        # 宿主路由已解除，因此全局 adapter 注册必须已释放，不能残留
+        self.assertFalse(plugin.registered)
+        self.assertNotIn(main_mod.PROVIDER_TYPE, main_mod.registry.provider_cls_map)
+
 
 if __name__ == "__main__":
     unittest.main()

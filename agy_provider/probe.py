@@ -12,6 +12,7 @@ from .errors import AgyError, PERMISSION_HINTS
 from .models import catalog_names, choices, find_option, options, select
 from .paths import plugin_data_root, windows_long_path
 from .process import (
+    _join_owned,
     cli_changed,
     cli_version,
     configured_binary_identity,
@@ -129,12 +130,12 @@ async def _run_probe(
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix="preflight-", dir=root) as directory:
         stage("authentication")
-        home = await asyncio.to_thread(
+        home = await _join_owned(asyncio.create_task(asyncio.to_thread(
             make_home,
             Path(directory),
             "Preflight only; no generation.",
             settings=settings,
-        )
+        )))
         client = AcpClient(settings)
         try:
             stage("initialize")

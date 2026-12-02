@@ -5,7 +5,7 @@ import copy
 
 from .errors import AgyError
 from .messages import tool_continuation_tail
-from .transport import Event
+from .transport import Event, image_capability
 
 
 def _continuation_exchange(messages, baseline, call, text):
@@ -211,6 +211,10 @@ class ToolTurn:
                         resumed.cancel()
                         failed.cancel()
                         await asyncio.gather(resumed, failed, return_exceptions=True)
+                    if call.receipt is not None:
+                        await call.receipt.wait()
+                        if broker.delivery_uncertain:
+                            raise broker.delivery_error()
                     self.segment.clear()
                     self.waiting = None
                 else:
@@ -237,6 +241,8 @@ class ToolTurn:
             try:
                 await source.aclose()
             finally:
+                if self.claimed_half_open:
+                    self.claimed_half_open.release()
                 if self.meter is not None:
                     self.meter.finish(status=final_status, error_code=final_code)
                 self.finished = True
@@ -244,8 +250,17 @@ class ToolTurn:
                 if self.runtime.turns.get(self.key) is self:
                     del self.runtime.turns[self.key]
                 self.done_event.set()
+                self.runtime.notify_entries()
 
     async def _error(self, exc):
+        if (
+            self.meter is not None
+            and self.meter.replay_blocked
+            and isinstance(exc, AgyError)
+            and exc.code != "BUILTIN_DENIED"
+        ):
+            exc.no_retry = True
+            exc.no_fallback = True
         # Discard stale queued tool handoffs, never dispatch after a terminal error.
         while not self.queue.empty():
             self.queue.get_nowait()
@@ -286,7 +301,7 @@ class ToolTurn:
         broker = self.waiting["broker"]
         if len(exchange) == 3:
             attachments = exchange[2]["content"]
-            if not client.capabilities.get("promptCapabilities", {}).get("image"):
+            if not image_capability(client.capabilities):
                 attachments = [part for part in attachments if part["type"] == "text"]
             broker.resolve(call.id, exchange[1]["content"], attachments=attachments)
         else:
@@ -297,7 +312,7 @@ class ToolTurn:
         self.request.messages.extend(copy.deepcopy(exchange))
         self.resume.set()
 
-    async def events(self):
+    async def events(self, entry_owner=None):
         keep = completed = False
         try:
             while True:
@@ -307,9 +322,11 @@ class ToolTurn:
                 if item.kind == "tools":
                     if self.finished:
                         raise AgyError("TOOL_STALE", "工具请求已失效。")
-                    item.result["broker"].handoff(item.result["call"])
+                    item.result["broker"].handoff(item.result["call"], item.result["client"])
                     if self.meter is not None:
                         self.meter.tool_handed_off = True
+                    if entry_owner is not None:
+                        self.runtime.release_entry(self.key, entry_owner)
                     keep = True
                     yield item
                     return
@@ -344,12 +361,14 @@ class ToolTurn:
             # its try/finally. Wake both the host consumer and same-key waiters.
             await self._error(AgyError("CANCELLED", "工具轮已取消。"))
             self.finished = True
-            self.runtime.failure_guard.release_probe(self.claimed_half_open)
+            if self.claimed_half_open:
+                self.claimed_half_open.release()
             if self.meter is not None:
                 self.meter.finish(status="cancelled", error_code="CANCELLED")
             if self.runtime.turns.get(self.key) is self:
                 del self.runtime.turns[self.key]
             self.done_event.set()
+            self.runtime.notify_entries()
         if cancelled:
             raise cancelled
 
@@ -371,6 +390,7 @@ async def chat_events(
     claimed_half_open=None,
     allow_builtins: bool = False,
     finalizing: bool = False,
+    entry_owner=None,
     queue_deadline: float | None = None,
 ):
     """Per-entry lock releases on host handoff; retained job owns original lease."""
@@ -391,9 +411,10 @@ async def chat_events(
             "TOOL_TIMEOUT", "原工具执行已超时，迟到结果无法回填或已在处理。",
             no_retry=True, no_fallback=True,
         )
-    if key in runtime.entry_locks:
+    if key in runtime.entry_locks and runtime.entry_locks[key] is not entry_owner:
         raise AgyError("BUSY", "同一聊天入口正在处理。")
-    runtime.entry_locks[key] = True
+    if entry_owner is None:
+        entry_owner = runtime.entry_locks[key] = object()
     turn = runtime.turns.get(key)
     try:
         if finalizing or late_tool_result:
@@ -436,15 +457,10 @@ async def chat_events(
                 if runtime.turns.get(key) is turn:
                     runtime.turns.pop(key, None)
                 raise
-            source = turn.events()
+            source = turn.events(entry_owner)
         else:
             if result_tail:
                 raise AgyError("TOOL_STALE", "进程重载或会话结束后不能回填旧工具结果。")
-            if (
-                len(runtime.turns)
-                >= runtime.settings.max_pending + runtime.settings.max_concurrent
-            ):
-                raise AgyError("BUSY", "工具轮队列已满。")
             turn = ToolTurn(
                 runtime,
                 request,
@@ -463,11 +479,11 @@ async def chat_events(
                 queue_deadline=queue_deadline,
             )
             runtime.turns[key] = turn
-            source = turn.events()
+            source = turn.events(entry_owner)
         try:
             async for event in source:
                 yield event
         finally:
             await source.aclose()
     finally:
-        runtime.entry_locks.pop(key, None)
+        runtime.release_entry(key, entry_owner)

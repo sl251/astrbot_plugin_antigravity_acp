@@ -133,12 +133,12 @@ class RetryNoticeGuard:
     def _append_diagnostic(self, text, *, separator=""):
         # Aggregate header + continuation lines up to 4096B before classifying via
         # remote_error(..., retry_notice=True); notice text is never emitted.
-        if separator and len(self._notice_diagnostic) < self.max_diagnostic_bytes:
+        if separator and len(self._notice_diagnostic.encode()) < self.max_diagnostic_bytes:
             self._notice_diagnostic += separator
-        notice_room = max(0, self.max_diagnostic_bytes - len(self._notice_diagnostic))
-        notice_added = text[:notice_room]
-        line_room = max(0, self.max_diagnostic_bytes - len(self.diagnostic))
-        line_added = text[:min(notice_room, line_room)]
+        notice_room = max(0, self.max_diagnostic_bytes - len(self._notice_diagnostic.encode()))
+        notice_added = text.encode()[:notice_room].decode("utf-8", "ignore")
+        line_room = max(0, self.max_diagnostic_bytes - len(self.diagnostic.encode()))
+        line_added = notice_added.encode()[:line_room].decode("utf-8", "ignore")
         if line_added:
             self.diagnostic += line_added
         if notice_added or not self.error_code:
@@ -190,12 +190,12 @@ class RetryNoticeGuard:
         if self.continuing:
             if (
                 self.continuation_lines >= self.max_continuation_lines
-                or len(self._notice_diagnostic) >= self.max_diagnostic_bytes
+                or len(self._notice_diagnostic.encode()) >= self.max_diagnostic_bytes
             ):
                 self._end_continuation()
         elif (
             self._can_continue
-            and len(self._notice_diagnostic) < self.max_diagnostic_bytes
+            and len(self._notice_diagnostic.encode()) < self.max_diagnostic_bytes
         ):
             self.continuing = True
         else:
@@ -240,7 +240,7 @@ class RetryNoticeGuard:
                 if (
                     not newline
                     and not final
-                    and len(line) <= self.max_diagnostic_bytes
+                    and len(line.encode()) <= self.max_diagnostic_bytes
                     and self._possible_continuation(line)
                 ):
                     self.pending = line
@@ -274,7 +274,7 @@ class RetryNoticeGuard:
                 if (
                     not newline
                     and not final
-                    and len(line) <= self.max_diagnostic_bytes
+                    and len(line.encode()) <= self.max_diagnostic_bytes
                     and self._possible(candidate)
                 ):
                     self.pending = line
@@ -307,7 +307,7 @@ class TerminalNoticeGuard:
         self.line_start = True
 
     def _verdict(self, raw, final):
-        if len(raw) > 4096:
+        if len(raw.encode()) > 4096:
             return "emit"
         text = re.sub(r"\s+", " ", raw.replace("\ufe0f", "")).strip().lower()
         marked = text.startswith("⚠")

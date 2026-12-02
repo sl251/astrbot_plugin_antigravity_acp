@@ -894,10 +894,10 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
             )
             reserve = runtime._reserve
 
-            async def observe_reserve(session_key, deadline):
+            async def observe_reserve(session_key, deadline, temporary):
                 if session_key == key:
                     waiting_for_lease.set()
-                return await reserve(session_key, deadline)
+                return await reserve(session_key, deadline, temporary)
 
             async with runtime.lease("occupied", False):
                 with patch.object(runtime, "_reserve", side_effect=observe_reserve):

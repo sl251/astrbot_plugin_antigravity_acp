@@ -18,7 +18,9 @@ from .host_compat import max_steps_notice
 from .media import ImageFingerprints, prepare_media
 from .messages import digest, has_tool_image_markers, normalize, tool_continuation_tail
 from .paths import plugin_data_root
-from .sessions import Runtime
+from .failure_guard import ProbeLease
+from .process import _join_owned
+from .sessions import BACKGROUND_RUNTIMES, Runtime
 from .system_prompt import filter_host_capabilities
 from .telemetry import MAX_HISTORY_TURNS, TurnMeter, provider_tag, safe_context, safe_label
 from .turn_history import HISTORY_ID, instance_tag
@@ -114,7 +116,14 @@ def configure(settings: Settings) -> None:
 
 async def terminate_all() -> None:
     # Also includes temporary model-list providers made by the dashboard.
-    await asyncio.gather(*(instance.terminate() for instance in list(_instances)))
+    instances = list(_instances)
+    remaining = BACKGROUND_RUNTIMES.difference(inst.runtime for inst in instances)
+    results = await asyncio.gather(*(inst.terminate() for inst in instances),
+                                   *(runtime.close() for runtime in remaining),
+                                   return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 def resolve_tools_mode(
@@ -250,6 +259,15 @@ def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> 
     return rows
 
 
+async def _close_children(tasks, source=None):
+    for child in tasks:
+        if child is not None and not child.done():
+            child.cancel()
+    await asyncio.gather(*(child for child in tasks if child is not None), return_exceptions=True)
+    if source is not None:
+        await source.aclose()
+
+
 async def abortable(source: AsyncIterator, signal: asyncio.Event | None):
     stop = asyncio.create_task(signal.wait()) if signal is not None else None
     next_item = None
@@ -265,7 +283,7 @@ async def abortable(source: AsyncIterator, signal: asyncio.Event | None):
                 if stop in done:
                     raise asyncio.CancelledError
             try:
-                item = await next_item
+                item = await asyncio.shield(next_item)
             except StopAsyncIteration:
                 return
             finally:
@@ -273,11 +291,7 @@ async def abortable(source: AsyncIterator, signal: asyncio.Event | None):
                     next_item = None
             yield item
     finally:
-        tasks = [task for task in (stop, next_item) if task is not None]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await source.aclose()
+        await _join_owned(asyncio.create_task(_close_children((stop, next_item), source)))
 
 
 async def await_or_abort(operation, signal):
@@ -292,12 +306,9 @@ async def await_or_abort(operation, signal):
             )
             if stop in done:
                 raise asyncio.CancelledError
-        return await task
+        return await asyncio.shield(task)
     finally:
-        tasks = [t for t in (task, stop) if t]
-        for child in tasks:
-            child.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _join_owned(asyncio.create_task(_close_children((task, stop))))
 
 
 class AgyProvider(Provider):
@@ -465,13 +476,13 @@ class AgyProvider(Provider):
         )
         meter: TurnMeter | None = existing_turn.meter if owns_existing_turn else None
         is_existing_turn = owns_existing_turn
-        claimed_half_open: tuple[str, str] | None = None
+        claimed_half_open: ProbeLease | None = None
         snapshot = ToolSnapshot(None)
         request = None
         continuation = bool(tool_calls_result)
         final_notice = max_steps_notice(self, signal) if func_tool is None else None
         finalizing = finalization_has_results = False
-        prior_delivery = False
+        prior_delivery = final_notice is not None and signal in self.runtime.delivered_signals
         request_fingerprint: str | None = None
 
         try:
@@ -622,7 +633,7 @@ class AgyProvider(Provider):
             if finalizing:
                 allow_builtins = False
                 # The retained prompt owns its original meter until it closes.
-                prior_delivery = meter is not None and meter.replay_blocked
+                prior_delivery |= meter is not None and meter.replay_blocked
                 meter = None
             # Normalize validates any trusted split first; filtering its stable
             # system cannot promote a previously invalid split into trusted data.
@@ -697,9 +708,11 @@ class AgyProvider(Provider):
                         origin_turn_id=guard_check.origin_turn_id,
                         no_retry=True,
                     )
-                claimed_half_open = guard_check.half_open_scope
+                if guard_check.half_open_scope is not None:
+                    claimed_half_open = ProbeLease(self.runtime.failure_guard, guard_check.half_open_scope)
         except BaseException as exc:
-            self.runtime.failure_guard.release_probe(claimed_half_open)
+            if claimed_half_open:
+                claimed_half_open.release()
             cancelled = isinstance(exc, asyncio.CancelledError)
             code = exc.code if isinstance(exc, AgyError) else ("CANCELLED" if cancelled else "CONFIG")
             if meter is None:
@@ -728,46 +741,23 @@ class AgyProvider(Provider):
             raise
 
         queue_deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
+        entry_owner = None
         if key is not None and not owns_existing_turn and not meter.tool_result_supplied:
-            # 同一会话存在其他调用方持有的进行中工具轮时，排队等待其结束而不误杀原会话。
-            if (
-                self.runtime.callers
-                >= self.settings.max_pending + self.settings.max_concurrent
-            ):
-                self.runtime.failure_guard.release_probe(claimed_half_open)
-                meter.finish(status="error", error_code="BUSY")
-                raise AgyError("BUSY", "AGY 等待队列已满，请稍后再试。")
-            self.runtime.callers += 1
             try:
                 async with asyncio.timeout_at(queue_deadline):
-                    while True:
-                        if self.runtime.stopped:
-                            raise AgyError("CLOSED", "插件已停用或重新加载。")
-                        foreign = self.runtime.turns.get(key)
-                        if foreign is None or (
-                            signal is not None and signal is foreign.signal
-                        ):
-                            if key not in self.runtime.entry_locks:
-                                break
-                            await await_or_abort(asyncio.sleep(0.01), signal)
-                        else:
-                            await await_or_abort(foreign.done_event.wait(), signal)
-            except TimeoutError:
-                self.runtime.failure_guard.release_probe(claimed_half_open)
-                meter.finish(status="error", error_code="BUSY")
-                raise AgyError(
-                    "BUSY", "等待当前会话工具轮完成超时，请稍后再试。"
-                ) from None
+                    entry_owner = await self.runtime.acquire_entry(key, signal, await_or_abort)
             except BaseException as exc:
-                self.runtime.failure_guard.release_probe(claimed_half_open)
+                if claimed_half_open:
+                    claimed_half_open.release()
                 cancelled = isinstance(exc, asyncio.CancelledError)
-                meter.finish(
-                    status="cancelled" if cancelled else "error",
-                    error_code=exc.code if isinstance(exc, AgyError) else ("CANCELLED" if cancelled else "BUSY"),
-                )
+                code = exc.code if isinstance(exc, AgyError) else "CANCELLED" if cancelled else "BUSY"
+                meter.finish(status="cancelled" if cancelled else "error", error_code=code)
+                if isinstance(exc, TimeoutError):
+                    raise AgyError("BUSY", "等待当前会话完成超时。", no_retry=prior_delivery,
+                                   no_fallback=prior_delivery) from None
+                if prior_delivery and isinstance(exc, AgyError):
+                    exc.no_retry = exc.no_fallback = True
                 raise
-            finally:
-                self.runtime.callers -= 1
 
         if snapshot.tools or owns_existing_turn or continuation or finalizing:
             source = chat_events(
@@ -787,6 +777,7 @@ class AgyProvider(Provider):
                 allow_builtins=allow_builtins,
                 queue_deadline=queue_deadline,
                 finalizing=finalizing,
+                entry_owner=entry_owner,
             )
         else:
             source = self.runtime.stream(
@@ -814,6 +805,8 @@ class AgyProvider(Provider):
             async for event in events:
                 if event.kind == "text":
                     meter.observe_chunk(event.kind, event.text, streaming=streaming)
+                    if signal is not None and meter.replay_blocked:
+                        self.runtime.delivered_signals.add(signal)
                     text_parts.append(event.text)
                     yield LLMResponse(
                         role="assistant", completion_text=event.text, is_chunk=True
@@ -834,6 +827,8 @@ class AgyProvider(Provider):
                     )
                 elif event.kind == "tools":
                     handed_off = meter.tool_handed_off = True
+                    if signal is not None:
+                        self.runtime.delivered_signals.add(signal)
                     call = event.result["call"]
                     yield LLMResponse(
                         role="assistant",
@@ -848,6 +843,8 @@ class AgyProvider(Provider):
                     done_seen = True
                     exit_status = "ok"
                     exit_code = None
+                    if signal is not None:
+                        self.runtime.delivered_signals.add(signal)
                     result = event.result or {}
                     if result.get("stopReason") == "max_tokens":
                         logger.warning(
@@ -865,7 +862,17 @@ class AgyProvider(Provider):
                 raise AgyError("EMPTY", "AGY 未返回最终响应。")
         except BuiltinDenied as exc:
             exit_status, exit_code = "error", exc.code
-            if meter.replay_blocked or prior_delivery:
+            # 仅在已有正文、交接、工具回填或先前已放行内置工具时禁止改写为本地提示；
+            # 单纯由本次被拒自动内置工具通知触发的 auto_builtin_possible 仍正常交付终态提示，
+            # 以免触发宿主重放同时给予用户清晰反馈。
+            prior_side_effect = (
+                meter.body_seen
+                or meter.tool_handed_off
+                or meter.tool_result_supplied
+                or meter.builtin_used
+                or prior_delivery
+            )
+            if prior_side_effect:
                 exc.no_retry = exc.no_fallback = True
                 raise
             # Runtime retired the failed native session and recorded its cost.
@@ -917,6 +924,12 @@ class AgyProvider(Provider):
                         raise
                     raise AgyError("UPSTREAM", "结束已交付回合时失败。", no_retry=True, no_fallback=True) from None
                 raise
+            finally:
+                if entry_owner is not None:
+                    self.runtime.release_entry(key, entry_owner)
+                if not handed_off and claimed_half_open:
+                    claimed_half_open.release()
+                if signal is not None and meter.replay_blocked:
+                    self.runtime.delivered_signals.add(signal)
             if not handed_off and not done_seen and not meter.finished:
-                self.runtime.failure_guard.release_probe(claimed_half_open)
                 meter.finish(status=exit_status, error_code=exit_code)

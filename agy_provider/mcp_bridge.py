@@ -90,6 +90,14 @@ async def main(path):
                 async with asyncio.timeout(2110):
                     reply = await read_frame(source, 16 * LIMIT)
                 send({"id": ident, **reply})
+                if method == "tools/call":
+                    try:
+                        writer.write(b"1")
+                        await writer.drain()
+                    except OSError:
+                        # 应答已发出到 stdout；回执写入失败时绝不再发重复错误响应，
+                        # 由 broker 将本次交付保守记为 delivery_uncertain。
+                        pass
                 return
             else:
                 send(
@@ -114,7 +122,12 @@ async def main(path):
                     await asyncio.wait_for(writer.wait_closed(), 2)
                 except (OSError, TimeoutError):
                     pass
-            pending.pop(ident, None)
+
+    def completed(ident, task):
+        if pending.get(ident) is task:
+            del pending[ident]
+        if not task.cancelled():
+            task.exception()
 
     try:
         while line := await readline():
@@ -137,6 +150,9 @@ async def main(path):
                 continue  # initialized / roots/list_changed
             if type(ident) not in (str, int):
                 continue
+            if not isinstance(request.get("method"), str):
+                send({"id": ident, "error": {"code": -32600, "message": "Invalid method"}})
+                continue
             if ident in seen or len(seen) >= 4096 or len(pending) >= 16:
                 send(
                     {
@@ -149,7 +165,8 @@ async def main(path):
                 )
                 continue
             seen.add(ident)
-            pending[ident] = asyncio.create_task(handle(request))
+            task = pending[ident] = asyncio.create_task(handle(request))
+            task.add_done_callback(lambda done, key=ident: completed(key, done))
     finally:
         stopped.set()
         if transport is not None:
