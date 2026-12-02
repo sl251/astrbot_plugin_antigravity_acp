@@ -2264,7 +2264,7 @@ function renderDaily(nextData) {
   const detailEl = $("daily-detail");
   const modelSelect = $("daily-model-filter");
 
-  // 错误提示条（含重试按钮）
+  // 错误提示条（含重试按钮）或部分数据不完整提醒
   if (dailyError) {
     const span = el("span", "", dailyError);
     const retryBtn = el("button", "btn btn-sm", "重试");
@@ -2272,6 +2272,13 @@ function renderDaily(nextData) {
     retryBtn.disabled = dailyLoading;
     retryBtn.addEventListener("click", () => loadDailyUsage(dailyDays));
     alertEl.replaceChildren(span, retryBtn);
+    alertEl.hidden = false;
+  } else if (dailyData?.partial_data) {
+    const affected = Array.isArray(dailyData.partial_days) ? dailyData.partial_days.length : 0;
+    const msg = affected > 0
+      ? `所选区间有 ${affected} 天曾发生本地统计写入失败，当前展示数据可能不完整。`
+      : "所选区间曾发生本地统计写入失败，当前展示数据可能不完整。";
+    alertEl.replaceChildren(el("span", "", msg));
     alertEl.hidden = false;
   } else {
     alertEl.replaceChildren();

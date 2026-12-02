@@ -79,6 +79,7 @@ def catalog(result: dict) -> list[str]:
 
 
 async def select(client: AcpClient, result: dict, model: str, effort: str) -> list[dict]:
+    client.confirmed_model = None
     available = catalog(result)
     if model not in available:
         raise AgyError("MODEL", "所选模型不在当前 Gemini 目录中，请重新获取模型列表。")
@@ -92,7 +93,7 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
         if model_option:
             changed = await client.set_option(model_option["id"], model)
             config = options(changed) or config
-            actual = find_option(config, "model")
+            actual = find_option(options(changed), "model")
             confirmed = bool(actual and actual.get("currentValue") == model)
             if actual and actual.get("currentValue") not in {None, model}:
                 raise AgyError("MODEL", "AGY 未切换到请求的模型。")
@@ -106,7 +107,10 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
             # advertise or apply the previous model's thought levels in that case.
             config = options(changed)
             reported = (find_option(config, "model") or {}).get("currentValue")
-            confirmed = (reported or _model_data(changed).get("currentModelId")) == model
+            current_id = _model_data(changed).get("currentModelId")
+            if any(value is not None and value != model for value in (reported, current_id)):
+                raise AgyError("MODEL", "AGY 未切换到请求的模型。")
+            confirmed = model in (reported, current_id)
         else:
             raise AgyError("UNSUPPORTED", "此 CLI 没有提供模型选择能力。")
     client.confirmed_model = model if confirmed else None
@@ -123,7 +127,10 @@ async def select(client: AcpClient, result: dict, model: str, effort: str) -> li
         changed = await client.set_option(level["id"], effort)
         updated_model = find_option(options(changed), "model")
         if updated_model:
-            client.confirmed_model = model if updated_model.get("currentValue") == model else None
+            actual_model = updated_model.get("currentValue")
+            client.confirmed_model = model if actual_model == model else None
+            if actual_model is not None and actual_model != model:
+                raise AgyError("MODEL", "AGY 切换思考档位后模型不匹配。")
         actual = find_option(options(changed), "thought_level")
         if actual and actual.get("currentValue") not in {None, effort}:
             raise AgyError("UNSUPPORTED", "AGY 未应用所选思考档位。")

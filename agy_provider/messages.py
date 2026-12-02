@@ -90,6 +90,9 @@ def is_tool_image_user_message(
             url_part = image.get("image_url")
             if image.get("type") != "image_url" or not isinstance(url_part, dict):
                 return None
+            result_index = url_part.get("tool_result_index")
+            if result_index is not None and (type(result_index) is not int or result_index != 0):
+                return None
             url = url_part.get("url")
             if (
                 not isinstance(url, str)

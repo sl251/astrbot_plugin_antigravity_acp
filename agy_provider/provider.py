@@ -242,7 +242,7 @@ def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> 
             total_turns = len(inst.runtime.telemetry.history)
         else:
             turns = []
-            total_turns = 0
+            total_turns = None
         rows.append({
             "provider_id": safe_label(provider_id),
             "provider_tag": provider_tag(provider_id),
@@ -460,7 +460,7 @@ class AgyProvider(Provider):
         extra = self.provider_config.get("custom_extra_body") or {}
         provider_mode = extra.get("agy_tools_mode", "inherit")
         selected = str(model or self.get_model() or "")
-        diagnostic_model = selected if selected == self.get_model() or selected in self.runtime.model_cache else ""
+        diagnostic_model = selected if selected in self.runtime.model_cache else ""
         effort_raw = kwargs.get(
             "agy_thought_level", extra.get("agy_thought_level", "default")
         )
@@ -547,7 +547,7 @@ class AgyProvider(Provider):
             if snapshot.skipped:
                 logger.warning(
                     f"AGY 工具桥跳过 {len(snapshot.skipped)} 个不兼容工具 schema："
-                    + "; ".join(snapshot.skipped)
+                    + ", ".join(sorted(set(snapshot.skipped)))
                 )
             if snapshot.tools and (key is None or signal is None):
                 raise AgyError(

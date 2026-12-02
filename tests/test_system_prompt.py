@@ -215,6 +215,19 @@ WINDOWS_430_PS51 = (
 
 OPEN_LOCAL = '<execution_environment runtime="local">'
 CLOSE_TAG = "</execution_environment>"
+WORKSPACE_430 = (
+    "Current workspace: `/srv/astrbot/workspaces/demo`. "
+    "`astrbot_execute_shell` and `astrbot_execute_python` use it as their working directory. "
+    "`astrbot_file_read_tool`, `astrbot_file_write_tool`, `astrbot_file_edit_tool`, "
+    "and `astrbot_grep_tool` resolve relative paths from it. "
+    "Prefer relative paths within the workspace; do not assume this behavior for other tools."
+)
+NETWORK_POLICY_430 = (
+    "Local execution policy: Network access is disabled for local Shell/Python execution. "
+    "Do not retry the same network operation with another command, Python, "
+    "HTTP/HTTPS, or disabled certificate verification; these do not change the policy. "
+    "Local offline operations are still allowed."
+)
 
 
 class Astr30ExecutionEnvTagTests(unittest.TestCase):
@@ -224,7 +237,11 @@ class Astr30ExecutionEnvTagTests(unittest.TestCase):
         return f"{open_tag}\n{body}\n{CLOSE_TAG}".format(open_tag=open_tag, body=body, CLOSE_TAG=CLOSE_TAG)
 
     def test_full_local_block_with_host_sections_is_removed_entirely(self):
-        block = self._host_block("## Shell and sessions\n" + LINUX + "\n## Workspace\n工作区说明")
+        block = self._host_block(
+            "## Shell and sessions\n" + LINUX
+            + "\n\n## Execution policy\n" + NETWORK_POLICY_430
+            + "\n\n## Workspace\n" + WORKSPACE_430
+        )
         for newline in ("\n", "\r\n"):
             with self.subTest(newline=newline):
                 sep = newline
@@ -233,10 +250,10 @@ class Astr30ExecutionEnvTagTests(unittest.TestCase):
                 self.assertEqual(filter_host_capabilities(system), expected)
         self.assertEqual(filter_host_capabilities(block), "")
 
-    def test_execution_policy_marker_alone_qualifies_host_block(self):
+    def test_execution_policy_marker_alone_preserves_persona(self):
         block = self._host_block("## Execution policy\n禁止联网")
         system = "前\n" + block + "\n后"
-        self.assertEqual(filter_host_capabilities(system), "前\n后")
+        self.assertEqual(filter_host_capabilities(system), system)
 
     def test_windows_430_appcontainer_full_texts_are_removed(self):
         for block in (WINDOWS_430_PWSH, WINDOWS_430_PS51):
@@ -246,8 +263,19 @@ class Astr30ExecutionEnvTagTests(unittest.TestCase):
                 self.assertEqual(filter_host_capabilities(block), "")
 
     def test_windows_430_block_inside_tag_is_removed_with_tag(self):
-        block = self._host_block("## Shell and sessions\n" + WINDOWS_430_PWSH + "\n## Workspace\n说明")
+        block = self._host_block("## Shell and sessions\n" + WINDOWS_430_PWSH + "\n\n## Workspace\n" + WORKSPACE_430)
         self.assertEqual(filter_host_capabilities("p\n" + block + "\nq"), "p\nq")
+
+    def test_mixed_persona_inside_tag_preserves_persona_and_strips_only_exact_statement(self):
+        block = self._host_block(
+            "## Shell and sessions\n" + LINUX + "\n用户自定义人格规则：始终使用温和语气。"
+        )
+        system = "前\n" + block + "\n后"
+        cleaned = filter_host_capabilities(system)
+        self.assertIn("用户自定义人格规则：始终使用温和语气。", cleaned)
+        self.assertIn(OPEN_LOCAL, cleaned)
+        self.assertIn(CLOSE_TAG, cleaned)
+        self.assertNotIn("astrbot_shell_session", cleaned)
 
     def test_partial_tag_without_close_is_kept(self):
         system = "前\n" + OPEN_LOCAL + "\n## Shell and sessions\n内容未闭合"
@@ -288,7 +316,7 @@ class Astr30ExecutionEnvTagTests(unittest.TestCase):
         self.assertEqual(filter_host_capabilities(system), system)
 
     def test_mixed_blocks_only_genuine_host_block_removed(self):
-        genuine = self._host_block("## Workspace\n说明")
+        genuine = self._host_block("## Shell and sessions\n" + LINUX + "\n\n## Workspace\n" + WORKSPACE_430)
         persona = self._host_block("人格内容块")
         system = "前\n" + genuine + "\n中\n" + persona + "\n后"
         self.assertEqual(
@@ -303,22 +331,17 @@ class Astr30ExecutionEnvTagTests(unittest.TestCase):
         self.assertNotIn("astrbot_shell_session", filter_host_capabilities(system))
         self.assertIn("人格", filter_host_capabilities(system))
 
-    def test_rewritten_body_inside_tag_without_exact_sentence_is_removed(self):
-        # docs/429-prompt-investigation.md §6.1: rewritten tool text (contains
-        # astrbot_shell_session but different wording) must still be removed.
+    def test_rewritten_body_inside_tag_without_exact_sentence_is_preserved(self):
         body = (
             "## Shell and sessions\n"
             "宿主提供 astrbot_shell_session 托管会话，改写过措辞的工具段。"
         )
         block = self._host_block(body)
-        cleaned = filter_host_capabilities("人格\n" + block + "\n结尾")
-        self.assertNotIn("astrbot_shell_session", cleaned)
-        self.assertNotIn("<execution_environment", cleaned)
-        self.assertIn("人格", cleaned)
+        self.assertEqual(filter_host_capabilities(block), block)
 
     def test_stray_unclosed_persona_tag_does_not_swallow_real_host_block(self):
         stray = OPEN_LOCAL + "\n人格未闭合块内容"
-        real = self._host_block("## Workspace\n说明")
+        real = self._host_block("## Shell and sessions\n" + LINUX + "\n\n## Workspace\n" + WORKSPACE_430)
         system = "开头\n" + stray + "\n" + real + "\n结尾"
         cleaned = filter_host_capabilities(system)
         self.assertIn("人格未闭合块内容", cleaned)

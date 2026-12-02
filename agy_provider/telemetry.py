@@ -780,14 +780,14 @@ class TelemetryTracker:
         cache_checked = [
             t
             for t in reported
-            if t["cache_fields_present"].get("cachedReadTokens", False)
+            if t["cache_fields_present"].get("cachedReadTokens", False) and t["input_cached"] is not None
         ]
         missing_cache_fields = len(reported) - len(cache_checked)
 
         total_input_other = sum(t["input_other"] or 0 for t in reported)
-        total_input_cached = sum(t["input_cached"] or 0 for t in reported)
+        total_input_cached = sum(t["input_cached"] for t in cache_checked) if cache_checked else None
         total_output = sum(t["output"] or 0 for t in reported)
-        total_input = total_input_other + total_input_cached
+        total_input = total_input_other + (total_input_cached or 0)
 
         checked_other = sum(t["input_other"] or 0 for t in cache_checked)
         checked_cached = sum(t["input_cached"] or 0 for t in cache_checked)
@@ -795,7 +795,8 @@ class TelemetryTracker:
 
         failed_reported = [t for t in reported if t["status"] != "ok"]
         failed_other = sum(t["input_other"] or 0 for t in failed_reported)
-        failed_cached = sum(t["input_cached"] or 0 for t in failed_reported)
+        failed_cache = [t["input_cached"] for t in cache_checked if t["status"] != "ok"]
+        failed_cached = sum(failed_cache) if failed_cache else None
         failed_output = sum(t["output"] or 0 for t in failed_reported)
         known_input_other = [t["input_other"] for t in reported if t["input_other"] is not None]
 
@@ -869,6 +870,7 @@ class TelemetryTracker:
             "failed_reported_turns": len(failed_reported),
             "failed_input_other": failed_other,
             "failed_input_cached": failed_cached,
+            "failed_cache_samples": len(failed_cache),
             "failed_output": failed_output,
             "rebuild_reasons": ranked_reasons,
             "evictions": dict(self.evictions),
@@ -966,9 +968,12 @@ def format_cost_report(instances: list[dict], settings_summary: dict) -> str:
                 f"{_pct(summary['unavailable_ratio'])}）"
             )
         else:
+            partial = summary["total_input_cached"] is not None and (
+                summary["missing_cache_field_turns"] or summary["unavailable_usage_turns"]
+            )
             lines.append(
                 f"Token：输入 {_fmt_num(summary['total_input_other'])} · "
-                f"缓存 {_fmt_num(summary['total_input_cached'])} · "
+                f"缓存 {_fmt_num(summary['total_input_cached'])}{'（已知小计）' if partial else ''} · "
                 f"输出 {_fmt_num(summary['total_output'])}"
             )
             cache_line = (
@@ -985,10 +990,11 @@ def format_cost_report(instances: list[dict], settings_summary: dict) -> str:
             lines.append(cache_line)
 
         if summary["failed_reported_turns"] > 0:
+            partial = 0 < summary.get("failed_cache_samples", 0) < summary["failed_reported_turns"]
             lines.append(
                 f"失败消耗（{summary['failed_reported_turns']} 轮）："
                 f"输入 {_fmt_num(summary['failed_input_other'])} · "
-                f"缓存 {_fmt_num(summary['failed_input_cached'])} · "
+                f"缓存 {_fmt_num(summary['failed_input_cached'])}{'（已知小计）' if partial else ''} · "
                 f"输出 {_fmt_num(summary['failed_output'])}"
             )
         if summary["rebuild_reasons"]:

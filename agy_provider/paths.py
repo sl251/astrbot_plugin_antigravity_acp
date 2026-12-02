@@ -85,7 +85,8 @@ def cleanup_stale_dirs(
             if name.startswith(("preflight-", "login-")):
                 if name not in active_names and current - entry.stat(follow_symlinks=False).st_mtime >= min_age_seconds:
                     shutil.rmtree(entry.path, ignore_errors=True)
-                    removed += 1
+                    if not os.path.lexists(entry.path):
+                        removed += 1
             elif _NAMESPACE_RE.fullmatch(name):
                 try:
                     sub_entries = list(os.scandir(entry.path))
@@ -102,7 +103,8 @@ def cleanup_stale_dirs(
                             and current - sub.stat(follow_symlinks=False).st_mtime >= min_age_seconds
                         ):
                             shutil.rmtree(sub.path, ignore_errors=True)
-                            removed += 1
+                            if not os.path.lexists(sub.path):
+                                removed += 1
                     except OSError:
                         continue
                 try:

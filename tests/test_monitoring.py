@@ -561,5 +561,6 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(active_row["turns"][0]["input_cached"], 300)
             self.assertEqual(active_row["turns"][0]["output"], 124)
             self.assertEqual(idle_row["runtime_state"], "configured")
+            self.assertIsNone(idle_row["total_turns"])
             self.assertEqual(idle_row["turns"], [])
             self.assertNotIn(secret, json.dumps(payload, ensure_ascii=False))

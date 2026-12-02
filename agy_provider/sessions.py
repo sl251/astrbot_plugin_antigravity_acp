@@ -337,6 +337,7 @@ class Runtime:
         self.info_lock = asyncio.Lock()
         self.model_refresh = None
         self.model_refresh_acquired = None
+        self.model_epoch = 0
         self.model_cache: list[str] = []
         self.model_cache_time = 0.0
         self.model_cache_identity = None
@@ -623,6 +624,12 @@ class Runtime:
             await session.close_unlocked()
             raise
 
+    def invalidate_model_cache(self):
+        self.model_epoch += 1
+        self.model_cache.clear()
+        self.model_cache_time = 0.0
+        self.model_cache_identity = None
+
     async def get_models(self) -> list[str]:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
@@ -642,7 +649,9 @@ class Runtime:
             BACKGROUND_RUNTIMES.add(self)
             acquired = asyncio.Event()
             self.model_refresh_acquired = acquired
-            self.model_refresh = asyncio.create_task(self._refresh_models(acquired))
+            self.model_refresh = asyncio.create_task(
+                self._refresh_models(acquired, self.model_epoch)
+            )
             self.model_refresh.add_done_callback(self._models_done)
         refresh_task = self.model_refresh
         acquired = self.model_refresh_acquired
@@ -659,9 +668,11 @@ class Runtime:
             finally:
                 wait_acquired.cancel()
                 await asyncio.gather(wait_acquired, return_exceptions=True)
-        models, result_identity = await asyncio.shield(refresh_task)
+        models, result_identity, result_epoch = await asyncio.shield(refresh_task)
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
+        if result_epoch != self.model_epoch:
+            raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
         if (
             result_identity is not None
             and result_identity != configured_binary_identity(self.settings)
@@ -683,22 +694,31 @@ class Runtime:
         if self.sweeper is None and not self.retiring and self.model_refresh is None:
             BACKGROUND_RUNTIMES.discard(self)
 
-    async def _refresh_models(self, acquired: asyncio.Event | None = None):
+    async def _refresh_models(
+        self,
+        acquired: asyncio.Event | None = None,
+        epoch: int | None = None,
+    ):
         async with self.lease(uuid.uuid4().hex, temporary=True) as session:
             if acquired is not None:
                 acquired.set()
+            start_epoch = self.model_epoch if epoch is None else epoch
             result = await self.open(session, "")
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
+            if start_epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
             models = catalog(result)
             identity = session.cli_identity
         if identity is not None and identity != configured_binary_identity(self.settings):
             raise cli_changed()
+        if start_epoch != self.model_epoch:
+            raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
         if identity is not None:
             self.model_cache = models
             self.model_cache_identity = identity
             self.model_cache_time = time.monotonic()
-        return models, identity
+        return models, identity, start_epoch
 
     async def stream(
         self,
@@ -727,7 +747,7 @@ class Runtime:
                 provider=provider_id,
                 session_key_raw=key,
                 mode="tools" if ((snapshot and snapshot.tools) or allow_builtins) else "chat",
-                model=model,
+                model=model if model in self.model_cache else "",
                 effort=effort,
                 system_bytes=request.system_bytes,
                 transient_bytes=len((request.transient_data or "").encode()),

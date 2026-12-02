@@ -1,5 +1,6 @@
 """全局本地 runner 路由与面板受限 ACP 管理操作。"""
 
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import hashlib
 import hmac
@@ -36,6 +37,97 @@ def compute_acp_modalities(settings, tools_mode: str) -> list[str]:
     if getattr(settings, "enable_images", False):
         modalities.append("image")
     return modalities
+
+
+def _effective_model(config):
+    return config.get("model") or (config.get("model_config") or {}).get("model") or ""
+
+
+def _safe_modalities(raw):
+    """安全归一化 modalities 字段，避免畸形非列表配置触发 TypeError。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    return (raw,)
+
+
+def _inst_id(inst):
+    cfg = getattr(inst, "provider_config", None)
+    return cfg.get("id") if isinstance(cfg, dict) else None
+
+
+def _capture_route_state(manager, reload_ids):
+    """记录重载前的实例列表顺序与有效路由；无法保持有效路由时在写入前拒绝。"""
+    insts = getattr(manager, "provider_insts", None)
+    before_insts = list(insts) if isinstance(insts, (list, tuple)) else []
+    previous_inst = getattr(manager, "curr_provider_inst", None)
+    before_curr_id = _inst_id(previous_inst)
+    route = routing_snapshot(manager)
+    before_resolved_id = route.get("resolved_primary_id")
+    before_ids = {_inst_id(inst) for inst in before_insts}
+    affected_live = set(reload_ids) & before_ids
+    if affected_live and not isinstance(insts, list):
+        raise AgyError("ROUTE_MISMATCH", "当前宿主无法在重载后维持实例顺序，已中止写入以防切换默认路由。")
+    if affected_live and before_resolved_id is None and route.get("resolution_reason") == "unknown":
+        raise AgyError("ROUTE_MISMATCH", "无法确认重载前的有效默认路由，已中止写入以防路由漂移。")
+    return {
+        "before_insts": before_insts,
+        "before_curr_id": before_curr_id,
+        "before_resolved_id": before_resolved_id,
+        "reload_ids": set(reload_ids),
+    }
+
+
+def _restore_route_state(manager, state, *, verify=True):
+    """重载或回滚后恢复原实例顺序与当前指针，并校验有效默认路由未漂移。"""
+    insts = getattr(manager, "provider_insts", None)
+    inst_map = getattr(manager, "inst_map", {}) or {}
+    if isinstance(insts, list) and state["before_insts"]:
+        current = list(insts)
+        ordered = []
+        used = set()
+        for old_inst in state["before_insts"]:
+            pid = _inst_id(old_inst)
+            replacement = inst_map.get(pid) if pid in state["reload_ids"] else old_inst
+            if replacement is not None and replacement in current and id(replacement) not in used:
+                ordered.append(replacement)
+                used.add(id(replacement))
+        for inst in current:
+            if id(inst) not in used:
+                ordered.append(inst)
+                used.add(id(inst))
+        insts[:] = ordered
+    before_curr_id = state["before_curr_id"]
+    if before_curr_id is not None:
+        curr = inst_map.get(before_curr_id)
+        if curr is not None and curr in (getattr(manager, "provider_insts", None) or []):
+            manager.curr_provider_inst = curr
+    if verify and state["before_resolved_id"] is not None:
+        after = routing_snapshot(manager).get("resolved_primary_id")
+        if after != state["before_resolved_id"]:
+            raise AgyError("ROUTE_MISMATCH", "重载后有效默认路由发生漂移，已回滚配置。")
+
+
+def _runtime_drift(loaded, merged):
+    cfg = loaded.provider_config
+
+    def options(config):
+        extra = config.get("custom_extra_body")
+        extra = extra if isinstance(extra, dict) else {}
+        return (_effective_model(config), _safe_modalities(config.get("modalities")),
+                extra.get("agy_thought_level", "default"), extra.get("agy_tools_mode", "inherit"))
+
+    return options(cfg) != options(merged) or loaded.get_model() != _effective_model(merged)
+
+
+def _verify_loaded(manager, row):
+    merged = manager.get_merged_provider_config(row)
+    loaded = manager.inst_map.get(row["id"])
+    if merged.get("enable") and (
+        loaded is None or loaded not in manager.provider_insts or _runtime_drift(loaded, merged)
+    ):
+        raise AgyError("HOST", "重新加载后实例与有效配置仍不匹配。")
 
 
 def inspect_acp_provider(
@@ -100,17 +192,8 @@ def inspect_acp_provider(
     provider_insts = getattr(manager, "provider_insts", []) or []
     loaded = inst_map.get(provider_id)
     runtime_active = loaded is not None and loaded in provider_insts
-    if runtime_active:
-        loaded_cfg = getattr(loaded, "provider_config", {}) or {}
-        loaded_extra = loaded_cfg.get("custom_extra_body")
-        loaded_extra = loaded_extra if isinstance(loaded_extra, dict) else {}
-        if (
-            loaded_cfg.get("model") != merged.get("model")
-            or list(loaded_cfg.get("modalities") or []) != modalities
-            or loaded_extra.get("agy_thought_level", "default") != extra_dict.get("agy_thought_level", "default")
-            or loaded_extra.get("agy_tools_mode", "inherit") != extra_dict.get("agy_tools_mode", "inherit")
-        ):
-            errors.append("RUNTIME_CONFIG_DRIFT")
+    if runtime_active and _runtime_drift(loaded, merged):
+        errors.append("RUNTIME_CONFIG_DRIFT")
 
     route_info = route or {}
     primary_id = route_info.get("configured_primary_id")
@@ -209,7 +292,7 @@ def routing_snapshot(manager):
         "scope": "global", "configured_primary_id": None, "primary_exists": None,
         "primary_enabled": None, "resolved_primary_id": None, "is_acp": None,
         "resolution_reason": "unknown", "explicit_fallback_ids": [], "invalid_fallback_ids": [],
-        "non_default_profile_overrides": 0,
+        "non_default_profile_overrides": None,
         **last_service_observation(),
     }
     try:
@@ -233,11 +316,13 @@ def routing_snapshot(manager):
             cfg = _row(manager, fid)
             if not cfg or not _merged_enabled(manager, cfg) or manager.inst_map.get(fid) not in manager.provider_insts:
                 result["invalid_fallback_ids"].append(fid)
-        profiles = getattr(manager.acm, "confs", {})
+        profiles = getattr(manager.acm, "confs", None)
         if isinstance(profiles, dict):
             overrides = 0
             for prof in profiles.values():
-                if not isinstance(prof, dict) or prof is manager.acm.default_conf:
+                if not isinstance(prof, dict):
+                    return result
+                if prof is manager.acm.default_conf:
                     continue
                 _, local_profile, prof_runner = _runner_config(prof)
                 if local_profile:
@@ -283,6 +368,7 @@ async def _select_locked(manager, provider_id, *, acp_only=True):
     previous = model.get("provider_id")
     had_previous = "provider_id" in model
     previous_inst = manager.curr_provider_inst
+    previous_default = getattr(manager, "default_chat_provider_id", None)
 
     def verify():
         _, local, live = _runner_config(manager.acm.get_conf(None))
@@ -299,6 +385,8 @@ async def _select_locked(manager, provider_id, *, acp_only=True):
         if manager.curr_provider_inst is not target:
             raise AgyError("HOST", "宿主未同步全局聊天模型偏好。")
         verify()
+        if hasattr(manager, "default_chat_provider_id"):
+            manager.default_chat_provider_id = provider_id
     except BaseException:
         if had_previous:
             model["provider_id"] = previous
@@ -312,9 +400,9 @@ async def _select_locked(manager, provider_id, *, acp_only=True):
                     manager.curr_provider_inst = None
                 else:
                     await manager.set_provider(previous_inst.provider_config["id"], ProviderType.CHAT_COMPLETION)
+            if hasattr(manager, "default_chat_provider_id"):
+                manager.default_chat_provider_id = previous_default
         raise
-    if hasattr(manager, "default_chat_provider_id"):
-        manager.default_chat_provider_id = provider_id
 
 
 async def select_default(manager, provider_id):
@@ -389,16 +477,17 @@ def _replacement_candidates(manager, exclude_id: str) -> list[dict]:
 def provider_impact(manager, provider_id, observations):
     row = _acp_row(manager, provider_id)
     conf = manager.acm.default_conf
-    profiles = getattr(manager.acm, "confs", {})
+    profiles = getattr(manager.acm, "confs", None)
     configs = [conf]
     if isinstance(profiles, dict):
         configs.extend(c for c in profiles.values() if isinstance(c, dict) and c is not conf)
-    hits = {"primary": 0, "fallback": 0, "auxiliary": 0}
+    hits = {"global_primary": 0, "profile_primary": 0, "primary": 0, "fallback": 0, "auxiliary": 0}
     for config in configs:
         _, _, runner = _runner_config(config)
         model = runner.get("model", {})
         primary = int(model.get("provider_id") == provider_id)
         fallback = int(provider_id in (model.get("fallback_provider_ids") or []))
+        hits["global_primary" if config is conf else "profile_primary"] += primary
         hits["primary"] += primary
         hits["fallback"] += fallback
         hits["auxiliary"] += _aux_refs(runner, provider_id) - primary - fallback
@@ -409,8 +498,10 @@ def provider_impact(manager, provider_id, observations):
     route = routing_snapshot(manager)
     hits["global_resolved"] = (route["resolved_primary_id"] == provider_id
                                if route["resolution_reason"] not in {"unknown", "non_local_runner"} else None)
-    requires_migration = bool(hits["primary"] or hits["global_resolved"])
-    if requires_migration:
+    requires_migration = bool(hits["global_primary"] or hits["global_resolved"])
+    if hits["profile_primary"]:
+        block_reason = "profile_primary"
+    elif requires_migration:
         block_reason = "requires_migration"
     elif any(hits.values()):
         block_reason = "referenced"
@@ -419,12 +510,12 @@ def provider_impact(manager, provider_id, observations):
     return {
         "provider_id": provider_id, "enabled": _merged_enabled(manager, row),
         "references": hits, "profiles_scanned": len(configs),
-        "non_default_profile_overrides": route.get("non_default_profile_overrides", 0),
+        "non_default_profile_overrides": route["non_default_profile_overrides"],
         "session_scan": "unknown", "auxiliary_scan": "known_config_fields",
         "requires_migration": requires_migration,
         "replacement_candidates": _replacement_candidates(manager, provider_id),
-        "can_delete": not requires_migration, "can_disable": not requires_migration,
-        "can_confirm_offboard": True,
+        "can_delete": not (requires_migration or hits["profile_primary"]), "can_disable": not (requires_migration or hits["profile_primary"]),
+        "can_confirm_offboard": not hits["profile_primary"],
         "block_reason": block_reason,
     }
 
@@ -453,7 +544,10 @@ async def enable_provider(
                 raise AgyError("ROUTE_MISMATCH", "已加载实例与 ACP 配置不匹配。")
             sync_mod = modalities is not None and row.get("modalities") != list(modalities)
             reload_needed = not _merged_enabled(manager, row) or loaded not in manager.provider_insts or sync_mod
+            if loaded in manager.provider_insts:
+                reload_needed |= _runtime_drift(loaded, manager.get_merged_provider_config(row))
             previous_inst = manager.curr_provider_inst
+            route_state = _capture_route_state(manager, {provider_id}) if reload_needed else None
             try:
                 if reload_needed:
                     row["enable"] = True
@@ -461,8 +555,8 @@ async def enable_provider(
                         row["modalities"] = list(modalities)
                     config.save_config()
                     await manager.reload(row)
-                    if manager.inst_map.get(provider_id) not in manager.provider_insts:
-                        raise AgyError("HOST", "宿主没有加载目标实例。")
+                    _restore_route_state(manager, route_state, verify=not use_default)
+                    _verify_loaded(manager, row)
                 elif expected is not None:
                     # 之前原生创建未落盘时，显式重新保存一次配置。
                     config.save_config()
@@ -478,6 +572,7 @@ async def enable_provider(
                             await manager.terminate_provider(provider_id)
                     else:
                         await manager.reload(row)
+                    _restore_route_state(manager, route_state, verify=False)
                     if previous_inst is None or previous_inst in manager.provider_insts:
                         manager.curr_provider_inst = previous_inst
                 raise
@@ -487,138 +582,113 @@ async def enable_provider(
         raise AgyError("HOST", "宿主保存或加载失败，请核对实例和路由。") from None
 
 
+@asynccontextmanager
 async def _prepare_offboard_locked(manager, provider_id, migrate_default_to, force_confirm, observations):
-    """下线或删除前的引用迁移与校验，返回回滚状态。"""
+    """先检查全部引用，再在宿主资源锁内统一提交或恢复下线操作。"""
+    from astrbot.core.provider.entities import ProviderType
+
     impact = provider_impact(manager, provider_id, observations)
-    is_primary = impact["requires_migration"]
+    refs = impact["references"]
+    primary = impact["requires_migration"]
+    if refs["profile_primary"]:
+        raise AgyError("REFERENCE_BLOCKED", "请先调整对应非默认 profile 的主模型引用。")
+    if type(force_confirm) is not bool:
+        raise AgyError("CONFIG", "确认标记必须为布尔值。")
+    if primary:
+        if migrate_default_to == provider_id:
+            raise AgyError("CONFIG", "不能迁移到正在下线的实例。")
+        if migrate_default_to == "" and force_confirm:
+            pass
+        elif not isinstance(migrate_default_to, str) or not migrate_default_to:
+            raise AgyError("REFERENCE_BLOCKED", "请先选择替代默认模型。")
+        elif migrate_default_to not in {c["id"] for c in impact["replacement_candidates"]}:
+            raise AgyError("CONFIG", "替代实例必须是已启用并加载的聊天模型。")
+    if not force_confirm and (
+        not primary or refs["fallback"] or refs["auxiliary"] or refs["observed_session_overrides"]
+    ):
+        raise AgyError("REFERENCE_BLOCKED", "请查看备用链、辅助配置及会话影响并确认操作。")
+
     config = manager.acm.default_conf
     _, local, runner = _runner_config(config)
-    model_cfg = runner.get("model", {}) if local else {}
-    had_primary = "provider_id" in model_cfg
-    prev_primary = model_cfg.get("provider_id")
-    had_fallbacks = "fallback_provider_ids" in model_cfg
-    prev_fallbacks = deepcopy(model_cfg.get("fallback_provider_ids"))
-    prev_inst = manager.curr_provider_inst
-    prev_default_attr = getattr(manager, "default_chat_provider_id", None)
+    model = runner.get("model", {}) if local else {}
+    previous_model = deepcopy(model)
+    previous_inst = manager.curr_provider_inst
+    previous_default = getattr(manager, "default_chat_provider_id", None)
+    providers = config["provider"]
+    row = _acp_row(manager, provider_id)
+    index, old = providers.index(row), deepcopy(row)
+    loaded = manager.inst_map.get(provider_id)
+    old_position = manager.provider_insts.index(loaded) if loaded in manager.provider_insts else None
 
-    if is_primary:
-        if isinstance(migrate_default_to, str) and migrate_default_to:
-            if migrate_default_to == provider_id:
-                raise AgyError("CONFIG", "不能将默认模型迁移到正在停用或删除的实例。")
-            await _select_locked(manager, migrate_default_to, acp_only=False)
-        elif migrate_default_to == "" and force_confirm:
-            if isinstance(model_cfg, dict):
-                model_cfg.pop("provider_id", None)
-                if hasattr(manager, "default_chat_provider_id"):
-                    manager.default_chat_provider_id = ""
-        else:
-            raise AgyError("REFERENCE_BLOCKED", "该实例为全局默认模型，请先选择替代默认模型。")
-
-    refs = impact["references"]
-    if (refs["fallback"] or refs["auxiliary"] or refs["observed_session_overrides"]) and not force_confirm:
-        raise AgyError("REFERENCE_BLOCKED", "实例仍存在备用链、辅助配置或会话引用，请先确认影响。")
-    if not force_confirm and not is_primary:
-        raise AgyError("REFERENCE_BLOCKED", "请查看影响预览并确认操作。")
-
-    if force_confirm and isinstance(model_cfg.get("fallback_provider_ids"), list):
-        model_cfg["fallback_provider_ids"] = [
-            fid for fid in model_cfg["fallback_provider_ids"] if fid != provider_id
-        ]
-
-    async def rollback_route():
-        if isinstance(model_cfg, dict):
-            if had_primary:
-                model_cfg["provider_id"] = prev_primary
-            else:
-                model_cfg.pop("provider_id", None)
-            if had_fallbacks:
-                model_cfg["fallback_provider_ids"] = prev_fallbacks
-            else:
-                model_cfg.pop("fallback_provider_ids", None)
-        if hasattr(manager, "default_chat_provider_id") and prev_default_attr is not None:
-            manager.default_chat_provider_id = prev_default_attr
-        if manager.curr_provider_inst is not prev_inst:
-            if prev_inst is None:
-                manager.curr_provider_inst = None
-            else:
-                from astrbot.core.provider.entities import ProviderType
-
-                prev_id = prev_inst.provider_config.get("id")
-                if prev_id in manager.inst_map:
-                    await manager.set_provider(prev_id, ProviderType.CHAT_COMPLETION)
-
-    return rollback_route
-
-
-async def disable_provider(
-    manager,
-    provider_id: str,
-    *,
-    migrate_default_to: str | None = None,
-    force_confirm: bool = False,
-    observations=None,
-):
-    """受控停用 ACP 实例：必要时在同一锁内先迁移默认模型与清理备用引用。"""
-    obs = observations if observations is not None else OverrideObservations()
+    # 选择自身负责其校验与失败恢复。成功后，后续所有写入共享下方回滚边界。
+    if primary and migrate_default_to:
+        await _select_locked(manager, migrate_default_to, acp_only=False)
     try:
-        async with manager.resource_lock:
-            config = manager.acm.default_conf
-            row = _acp_row(manager, provider_id)
-            old = deepcopy(row)
-            rollback_route = await _prepare_offboard_locked(
-                manager, provider_id, migrate_default_to, force_confirm, obs
-            )
+        if primary and migrate_default_to == "":
+            model.pop("provider_id", None)
+            if hasattr(manager, "default_chat_provider_id"):
+                manager.default_chat_provider_id = ""
+        if force_confirm and isinstance(model.get("fallback_provider_ids"), list):
+            model["fallback_provider_ids"] = [fid for fid in model["fallback_provider_ids"] if fid != provider_id]
+        yield row
+    except BaseException:
+        model.clear()
+        model.update(previous_model)
+        row.clear()
+        row.update(old)
+        if row not in providers:
+            providers.insert(index, row)
+        manager.providers_config = providers
+        try:
+            config.save_config()
+        finally:
             try:
-                row["enable"] = False
-                config.save_config()
-                await manager.reload(row)
-            except BaseException:
-                row.clear()
-                row.update(old)
-                await rollback_route()
-                config.save_config()
-                await manager.reload(row)
-                raise
+                if old_position is not None:
+                    await manager.reload(row)
+                    restored = manager.inst_map[provider_id]
+                    manager.provider_insts.remove(restored)
+                    manager.provider_insts.insert(old_position, restored)
+                elif provider_id in manager.inst_map:
+                    await manager.terminate_provider(provider_id)
+            finally:
+                if hasattr(manager, "default_chat_provider_id"):
+                    manager.default_chat_provider_id = previous_default
+                if previous_inst is None:
+                    manager.curr_provider_inst = None
+                else:
+                    prev_id = previous_inst.provider_config["id"]
+                    await manager.set_provider(prev_id, ProviderType.CHAT_COMPLETION)
+        raise
+
+
+async def disable_provider(manager, provider_id, *, migrate_default_to=None, force_confirm=False, observations=None):
+    try:
+        async with manager.resource_lock, _prepare_offboard_locked(
+            manager, provider_id, migrate_default_to, force_confirm, observations or OverrideObservations()
+        ) as row:
+            row["enable"] = False
+            manager.acm.default_conf.save_config()
+            await manager.reload(row)
+            if manager.inst_map.get(provider_id) is not None:
+                raise AgyError("HOST", "宿主仍加载已停用实例。")
     except AgyError:
         raise
     except Exception:
         raise AgyError("HOST", "停用实例失败，请核对宿主配置和默认路由。") from None
 
 
-async def delete_acp_provider(
-    manager,
-    provider_id: str,
-    *,
-    migrate_default_to: str | None = None,
-    force_confirm: bool = False,
-    observations=None,
-):
-    """受控删除 ACP 实例：在同一锁内先迁移默认模型并清理配置。"""
-    obs = observations if observations is not None else OverrideObservations()
+async def delete_acp_provider(manager, provider_id, *, migrate_default_to=None, force_confirm=False, observations=None):
     try:
-        async with manager.resource_lock:
+        async with manager.resource_lock, _prepare_offboard_locked(
+            manager, provider_id, migrate_default_to, force_confirm, observations or OverrideObservations()
+        ) as row:
             config = manager.acm.default_conf
-            row = _acp_row(manager, provider_id)
-            providers = config["provider"]
-            idx = providers.index(row)
-            old_row = deepcopy(row)
-            rollback_route = await _prepare_offboard_locked(
-                manager, provider_id, migrate_default_to, force_confirm, obs
-            )
-            try:
-                providers.pop(idx)
-                config.save_config()
-                await manager.terminate_provider(provider_id)
-                manager.providers_config = providers
-            except BaseException:
-                if row not in providers:
-                    providers.insert(idx, old_row)
-                await rollback_route()
-                config.save_config()
-                manager.providers_config = providers
-                if _merged_enabled(manager, old_row):
-                    await manager.reload(old_row)
-                raise
+            config["provider"].remove(row)
+            config.save_config()
+            await manager.terminate_provider(provider_id)
+            if manager.inst_map.get(provider_id) is not None:
+                raise AgyError("HOST", "宿主仍加载已删除实例。")
+            manager.providers_config = config["provider"]
     except AgyError:
         raise
     except Exception:
@@ -656,6 +726,7 @@ async def update_acp_provider(
             extra = deepcopy(row.get("custom_extra_body") if isinstance(row.get("custom_extra_body"), dict) else {})
             extra["agy_thought_level"] = effort
             extra["agy_tools_mode"] = tools_mode
+            route_state = _capture_route_state(manager, {provider_id})
             try:
                 row["model"] = model
                 row["custom_extra_body"] = extra
@@ -667,12 +738,15 @@ async def update_acp_provider(
                         row["provider_source_id"] = source_id
                 config.save_config()
                 await manager.reload(row)
+                _restore_route_state(manager, route_state, verify=True)
+                _verify_loaded(manager, row)
                 manager.providers_config = config["provider"]
             except BaseException:
                 row.clear()
                 row.update(old)
                 config.save_config()
                 await manager.reload(row)
+                _restore_route_state(manager, route_state, verify=False)
                 raise
             return model_changed
     except AgyError:
@@ -704,7 +778,8 @@ async def repair_acp_providers(
                     if isinstance(row, dict)
                     and manager.get_merged_provider_config(row).get("type") == "agy_acp"
                 ]
-            snapshots: list[tuple[dict, dict]] = []
+            # 先完整计算所有待修复项并完成路由前置校验，避免中途抛错留下半修改的内存配置。
+            plan: list[tuple[dict, dict, dict, list[str], bool]] = []
             for row in targets:
                 merged = manager.get_merged_provider_config(row)
                 extra = deepcopy(row.get("custom_extra_body") if isinstance(row.get("custom_extra_body"), dict) else {})
@@ -716,36 +791,38 @@ async def repair_acp_providers(
                 expected_mods = compute_acp_modalities(settings, tools_mode)
                 needs_source = bool(source_id and row.get("provider_source_id") not in source_ids)
                 loaded = (getattr(manager, "inst_map", None) or {}).get(row.get("id"))
-                runtime_drifted = False
-                if loaded is not None:
-                    lcfg = getattr(loaded, "provider_config", {}) or {}
-                    lextra = lcfg.get("custom_extra_body") if isinstance(lcfg.get("custom_extra_body"), dict) else {}
-                    runtime_drifted = (
-                        list(lcfg.get("modalities") or []) != expected_mods
-                        or lextra.get("agy_thought_level", "default") != effort
-                        or lextra.get("agy_tools_mode", "inherit") != tools_mode
-                    )
+                runtime_drifted = bool(merged.get("enable")) and (
+                    loaded not in manager.provider_insts or _runtime_drift(loaded, merged)
+                )
                 if (
                     extra.get("agy_thought_level") != effort
                     or extra.get("agy_tools_mode") != tools_mode
-                    or list(row.get("modalities") or []) != expected_mods
+                    or _safe_modalities(row.get("modalities")) != expected_mods
                     or needs_source
                     or runtime_drifted
                 ):
-                    snapshots.append((row, deepcopy(row)))
                     extra["agy_thought_level"] = effort
                     extra["agy_tools_mode"] = tools_mode
-                    row["custom_extra_body"] = extra
-                    row["modalities"] = expected_mods
-                    if needs_source:
-                        row["provider_source_id"] = source_id
-                    repaired_ids.append(row["id"])
-            if not snapshots:
+                    plan.append((row, deepcopy(row), extra, expected_mods, needs_source))
+            if not plan:
                 return []
+            reload_ids = {row["id"] for row, *_ in plan if row.get("id")}
+            route_state = _capture_route_state(manager, reload_ids)
+            snapshots: list[tuple[dict, dict]] = []
+            for row, old, extra, expected_mods, needs_source in plan:
+                snapshots.append((row, old))
+                row["custom_extra_body"] = extra
+                row["modalities"] = expected_mods
+                if needs_source:
+                    row["provider_source_id"] = source_id
+                repaired_ids.append(row["id"])
             try:
                 config.save_config()
                 for row, _ in snapshots:
                     await manager.reload(row)
+                _restore_route_state(manager, route_state, verify=True)
+                for row, _ in snapshots:
+                    _verify_loaded(manager, row)
                 manager.providers_config = providers
             except BaseException:
                 for row, old in snapshots:
@@ -754,6 +831,7 @@ async def repair_acp_providers(
                 config.save_config()
                 for row, _ in snapshots:
                     await manager.reload(row)
+                _restore_route_state(manager, route_state, verify=False)
                 raise
             return repaired_ids
     except AgyError:

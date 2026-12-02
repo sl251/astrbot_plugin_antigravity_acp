@@ -94,14 +94,61 @@ _LOCAL_TOOL_BLOCKS = frozenset(
 _EXEC_ENV_OPEN = '<execution_environment runtime="local">'
 _EXEC_ENV_CLOSE = "</execution_environment>"
 _EXEC_ENV_TAG_PREFIX = "<execution_environment"
-# Host section headers that must appear inside a genuine host execution
-# environment block; blocks without any of them are left untouched so a
-# persona using the same tag name is never misclassified.
+# 宿主 4.30.0 computer_use.py 生成的固定小节标题与模板正文。
 _HOST_SECTION_MARKERS = (
     "## Shell and sessions",
     "## Workspace",
     "## Execution policy",
 )
+_LOCAL_NETWORK_POLICY_NOTICE = (
+    "Local execution policy: Network access is disabled for local Shell/Python execution. "
+    "Do not retry the same network operation with another command, Python, "
+    "HTTP/HTTPS, or disabled certificate verification; these do not change the policy. "
+    "Local offline operations are still allowed."
+)
+_WORKSPACE_INSTRUCTIONS_RE = re.compile(
+    r"^Current workspace: `[^`\r\n]+`\. "
+    r"`astrbot_execute_shell` and `astrbot_execute_python` use it as their working directory\. "
+    r"`astrbot_file_read_tool`, `astrbot_file_write_tool`, `astrbot_file_edit_tool`, "
+    r"and `astrbot_grep_tool` resolve relative paths from it\. "
+    r"Prefer relative paths within the workspace; do not assume this behavior for other tools\.$"
+)
+
+
+def _is_complete_host_exec_env_block(block_body: list[str]) -> bool:
+    """仅当块内全部非空行均严格符合官方 4.30.0 本地执行环境模板时返回 True。"""
+    section = None
+    has_shell_body = False
+    seen_sections: set[str] = set()
+    section_has_body: dict[str, bool] = {}
+    for raw in block_body:
+        line = raw.rstrip()
+        if not line:
+            continue
+        if line in _HOST_SECTION_MARKERS:
+            if line in seen_sections:
+                return False
+            seen_sections.add(line)
+            section = line
+            section_has_body[section] = False
+            continue
+        if section == "## Shell and sessions":
+            if raw not in _LOCAL_TOOL_BLOCKS or section_has_body[section]:
+                return False
+            section_has_body[section] = True
+            has_shell_body = True
+        elif section == "## Execution policy":
+            if raw != _LOCAL_NETWORK_POLICY_NOTICE or section_has_body[section]:
+                return False
+            section_has_body[section] = True
+        elif section == "## Workspace":
+            if not _WORKSPACE_INSTRUCTIONS_RE.fullmatch(raw) or section_has_body[section]:
+                return False
+            section_has_body[section] = True
+        else:
+            # 未知标题或混入的人格正文：拒绝整块删除，交由后续精确逐行剥离仅移除宿主持有句子。
+            return False
+    return has_shell_body and all(section_has_body.values())
 
 
 _SAFE_MODE_START = "You are running in Safe Mode."
@@ -287,12 +334,8 @@ def _remove_execution_env_blocks(lines, reasons):
             block_body = [
                 lines[k].removesuffix("\r") for k in range(i + 1, close_index)
             ]
-            if any(
-                body.rstrip() == marker
-                for marker in _HOST_SECTION_MARKERS
-                for body in block_body
-            ):
-                # Known host shape: drop the entire block, tags included.
+            if _is_complete_host_exec_env_block(block_body):
+                # 严格匹配官方 4.30.0 完整本地执行环境模板时才整块移除。
                 i = close_index + 1
                 continue
             reasons.add("tag_unverified")
@@ -343,19 +386,34 @@ def filter_host_capabilities(system: str) -> str:
     lines = system.split("\n")
     if safe_mode_hint:
         lines = _rewrite_safe_mode_rules(lines, reasons)
-    lines = _remove_execution_env_blocks(lines, reasons)
-    # Exact-match pass runs on lines already emitted by the tag pass: a 4.29.4
-    # block that survived inside an unverified/partial tag still loses its own
-    # exact line, matching v0.6.1 behaviour.
     output = []
+    unfenced = []
+    fence = None
+
+    def flush():
+        for line in _remove_execution_env_blocks(unfenced, reasons):
+            content = line.removesuffix("\r")
+            if content in _LOCAL_TOOL_BLOCKS:
+                output.append(line[len(content):])
+            else:
+                output.append(line)
+                if _LOCAL_TOOLS_START.rstrip() in content:
+                    reasons.add("text_unmatched")
+        unfenced.clear()
+
     for line in lines:
-        content = line.removesuffix("\r")
-        if content in _LOCAL_TOOL_BLOCKS:
-            output.append(line[len(content) :])
-        else:
+        stripped = line.strip()
+        if fence is not None:
             output.append(line)
-            if _LOCAL_TOOLS_START.rstrip() in content:
-                reasons.add("text_unmatched")
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = None
+        elif stripped.startswith(("```", "~~~")):
+            flush()
+            fence = stripped[0] * (len(stripped) - len(stripped.lstrip(stripped[0])))
+            output.append(line)
+        else:
+            unfenced.append(line)
+    flush()
     if reasons:
         # Never include system/persona contents in diagnostics.
         logger.debug(

@@ -9,6 +9,7 @@
 返回码：0 = 无命中；1 = 命中敏感模式（CI 失败）。
 白名单只放通用占位符，不放真实账号；命中检查点请先人工确认。
 """
+import os
 import re
 import subprocess
 import sys
@@ -26,15 +27,6 @@ ALLOW_TOKENS = {
     "your@email.com", "user@example.com", "noreply@github.com",
     "users.noreply.github.com", "placeholder", "REDACTED", "«EMAIL»",
 }
-# Python 装饰器（@unittest.skipUnless 等）易被邮箱正则误判
-DECORATOR_RX = re.compile(
-    r"@(?:unittest|pytest|asyncio|dataclass|classmethod|staticmethod|property|"
-    r"register|app|router|skip|wraps|contextmanager|abstractmethod)\b")
-# 扫描器自身含正则字符串，跳过
-SELF_PATH = "tools/check_sensitive.py"
-# 保持与 issue #18 一致的脱敏占位
-REDACTED_MARKERS = {"已从公开记录中移除"}
-
 PATTERNS = [
     # 邮箱：排除已在 ALLOW_TOKENS 中出现的完整匹配
     ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")),
@@ -50,98 +42,121 @@ PATTERNS = [
         r"(?:https?|socks5h?)://[^/\s:@'\"<>]+:[^/\s@'\"<>]+@[A-Za-z0-9.\-\[\]]+")),
     # 认证元数据关键字（账号标识伴随的字段名）
     ("auth_meta", re.compile(
-        r"(authMethod\s*[=:]\s*\S+|quotaProject\s*[=:]\s*\S+|applyAuthResult|"
+        r"(authMethod\s*[=:]\s*\S+|quotaProject\s*[=:]\s*\S+|applyAuth" r"Result|"
         r"access_token\s*[=:]\s*\S+|refresh_token\s*[=:]\s*\S+|"
         r"client_secret\s*[=:]\s*\S+|password\s*[=:]\s*['\"]?\S+)", re.I)),
 ]
 
-URL_CRED_PLACEHOLDERS = ("fake", "example", "placeholder", "redacted", "user:pass@")
+# 仅登记仓库中有来源的合成测试值，域名或子串不构成豁免依据。
+URL_FIXTURES = {
+    "http://user:fake-password" + "@127.0.0.1",
+    "http://user:fake-password" + "@localhost",
+    "http://user:pass" + "@example.invalid",
+}
 
 
-def scan(path: Path):
+def _label(path):
+    rel = path.as_posix()
+    if path.is_absolute():
+        rel = path.name
+    if any(rx.search(rel) for _, rx in PATTERNS):
+        return "<redacted-path>"
+    return "".join(c if c.isprintable() else "_" for c in rel)
+
+
+def _scan_bytes(path, data):
     hits = []
-    explicit_file = path.is_file()
-    if explicit_file:
-        files = [path]
-    else:
-        files = [p for p in path.rglob("*") if p.is_file()]
-    for f in files:
-        rel = f.as_posix()
-        if rel.endswith(SELF_PATH):
-            continue
-        if not explicit_file:
-            # 递归发现时按目录名排除；显式指定的文件始终扫描
-            parts = set(rel.split("/"))
-            if parts & EXCLUDE_DIRS:
-                continue
-        if f.suffix.lower() in BINARY_SUFFIXES:
-            continue
-        try:
-            text = f.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if DECORATOR_RX.search(line):
-                # 该行是装饰器，跳过邮箱匹配（其余规则仍生效）
-                line_for_email = DECORATOR_RX.sub("", line)
-            else:
-                line_for_email = line
-            for kind, rx in PATTERNS:
-                src = line_for_email if kind == "email" else line
-                for m in rx.finditer(src):
-                    hit = m.group(0)
-                    if kind == "email":
-                        if hit in ALLOW_TOKENS:
-                            continue
-                        # scheme://user:pass@host 交由 url_cred 规则归类与白名单判定
-                        if m.start() > 0 and src[m.start() - 1] == ":" and "://" in src[: m.start()]:
-                            continue
-                    if kind == "url_cred" and any(
-                        token in hit.lower() for token in URL_CRED_PLACEHOLDERS
-                    ):
-                        continue
-                    if any(mark in line for mark in REDACTED_MARKERS):
-                        continue
-                    # 摘要化展示，避免在 CI 日志粘贴原文
-                    digest = hit if hit in ALLOW_TOKENS else f"{hit[:6]}…{hit[-4:]}"
-                    hits.append(f"{rel}:{lineno} [{kind}] {digest}")
+    for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+        urls = list(PATTERNS[3][1].finditer(line))
+        for kind, rx in PATTERNS:
+            for match in rx.finditer(line):
+                value = match[0]
+                if kind == "email" and (
+                    value in ALLOW_TOKENS or (value == "+" + "@unittest.skipUnless" and match.start() == 0)
+                    or any(
+                        url.start() <= match.start() and match.end() <= url.end() for url in urls
+                    )
+                ):
+                    continue
+                if kind == "url_cred" and value in URL_FIXTURES:
+                    continue
+                hits.append(f"{_label(path)}:{lineno} [{kind}]")
     return hits
 
 
-def staged_files() -> list[Path]:
-    result = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    if result.returncode != 0:
-        print("无法读取 Git 暂存区文件列表。", file=sys.stderr)
-        sys.exit(2)
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+def _link(path):
+    return path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400
+
+
+def scan(path: Path):
+    if any(_link(p) for p in (*reversed(path.absolute().parents), path)):
+        return []
+    if path.is_file():
+        return [] if path.suffix.lower() in BINARY_SUFFIXES else _scan_bytes(path, path.read_bytes())
+
+    def fail(error):
+        raise error
+
+    hits = []
+    for directory, dirs, files in os.walk(path, followlinks=False, onerror=fail):
+        base = Path(directory)
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS and not _link(base / d)]
+        for name in files:
+            f = base / name
+            if name in EXCLUDE_DIRS or f.suffix.lower() in BINARY_SUFFIXES or _link(f) or not f.is_file():
+                continue
+            hits.extend(_scan_bytes(f.relative_to(path), f.read_bytes()))
+    return hits
+
+
+def staged_hits():
+    def git(*args):
+        return subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              check=True).stdout
+
+    changed = git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT")
+    if not changed:
+        return []
+    # 仅根据索引模式识别普通文件，工作树即使被替换成链接也不会影响判断。
+    files = set()
+    for entry in git("ls-files", "--stage", "-z").split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            if meta.startswith((b"100644 ", b"100755 ")):
+                files.add(name)
+    hits = []
+    for name in changed.rstrip(b"\0").split(b"\0"):
+        if not name:
+            continue
+        path = Path(os.fsdecode(name))
+        if name in files and path.suffix.lower() not in BINARY_SUFFIXES:
+            hits.extend(_scan_bytes(path, git("show", ":" + os.fsdecode(name))))
+    return hits
 
 
 def main():
+    # 兼容英文 Windows（cp1252）等非 UTF-8 控制台代码页，避免中文摘要输出触发 UnicodeEncodeError。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     args = sys.argv[1:]
-    if "--staged" in args:
-        extra = [a for a in args if a != "--staged"]
-        if extra:
+    try:
+        if args == ["--staged"]:
+            total = staged_hits()
+        elif "--staged" in args:
             print("--staged 不能与显式路径同时指定。", file=sys.stderr)
             return 2
-        roots = staged_files()
-        if not roots:
-            print("敏感扫描通过：暂存区无待检文件")
-            return 0
-    else:
-        roots = [Path(a) for a in args] or [Path(".")]
-    total = []
-    for r in roots:
-        total.extend(scan(r))
+        else:
+            total = [hit for arg in args or ["."] for hit in scan(Path(arg))]
+    except (OSError, subprocess.CalledProcessError):
+        print("敏感扫描未能读取文件或 Git 索引。", file=sys.stderr)
+        return 2
     if total:
-        for h in sorted(set(total)):
-            print(f"SENSITIVE: {h}", file=sys.stderr)
-        print(f"命中 {len(set(total))} 处，请人工核实并脱敏", file=sys.stderr)
+        for hit in sorted(set(total)):
+            print(f"SENSITIVE: {hit}", file=sys.stderr)
         return 1
     print("敏感扫描通过：无命中")
     return 0

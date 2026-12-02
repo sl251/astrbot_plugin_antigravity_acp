@@ -42,6 +42,14 @@ def _private_path(info, *, directory=False):
     return True
 
 
+def check_private_sidecars(path):
+    for suffix in ("-journal", "-wal", "-shm"):
+        with suppress(FileNotFoundError):
+            if not _private_path(path.with_name(path.name + suffix).lstat()):
+                raise OSError
+
+
+
 class TurnHistory:
     def __init__(self, root):
         self.db = self.timer = None
@@ -63,7 +71,7 @@ class TurnHistory:
             finally:
                 os.close(fd)
 
-            self._check_sidecars()
+            check_private_sidecars(self.path)
             self.db = sqlite3.connect(self.path, timeout=0.01)
             self.db.execute("PRAGMA trusted_schema = OFF")
             if self.db.execute("PRAGMA user_version").fetchone()[0] not in (0, _SCHEMA_VERSION):
@@ -83,12 +91,6 @@ class TurnHistory:
             self._schedule_expiry()
         except (OSError, sqlite3.Error):
             self._degrade()
-
-    def _check_sidecars(self):
-        for suffix in ("-journal", "-wal", "-shm"):
-            with suppress(FileNotFoundError):
-                if not _private_path(self.path.with_name(self.path.name + suffix).lstat()):
-                    raise OSError
 
     def _migrate(self):
         version, = self.db.execute("PRAGMA user_version").fetchone()
@@ -123,7 +125,7 @@ class TurnHistory:
     def _expire(self):
         self.timer = None
         try:
-            self._check_sidecars()
+            check_private_sidecars(self.path)
             with self.db:
                 self._prune(time.time())
             self._schedule_expiry()
@@ -134,7 +136,7 @@ class TurnHistory:
         if self.db is None:
             return
         try:
-            self._check_sidecars()
+            check_private_sidecars(self.path)
             payload = json.dumps(stats, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
             with self.db:
                 self.db.execute("INSERT INTO turns(instance, sample, stamp, stats) VALUES (?,?,?,?) "
@@ -150,7 +152,7 @@ class TurnHistory:
         if self.db is None:
             return []
         try:
-            self._check_sidecars()
+            check_private_sidecars(self.path)
             rows = self.db.execute("SELECT stamp, stats FROM turns WHERE instance = ? AND stamp > ? AND stamp <= ? "
                                    "ORDER BY stamp DESC, id DESC LIMIT ?",
                                    (instance, now - HISTORY_TTL_SECONDS, now, MAX_HISTORY_TURNS))

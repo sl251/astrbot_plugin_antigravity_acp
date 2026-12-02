@@ -83,11 +83,13 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authorization_code_validation(self):
         await self.waiting()
-        for code in (None, "", "  ", "a\nb", "a\rb", "a\x00b", "a\x7fb", "a" * 4097):
+        for code in (None, "", "  ", "a\nb", "a\rb", "a\x00b", "a\x7fb", "\ud800", "a\u2028b", "a" * 4097):
             with self.assertRaises(AgyError) as caught:
                 await self.flow.submit("admin", "ticket", code)
             self.assertEqual(caught.exception.code, "CONFIG")
         self.flow.proc.stdin.write.assert_not_called()
+        self.assertEqual(self.flow.state, "waiting")
+        self.assertFalse(self.flow.submitted)
 
     async def test_submit_once_and_clear_url(self):
         await self.waiting()

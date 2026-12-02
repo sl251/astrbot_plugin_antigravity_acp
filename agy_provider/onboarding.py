@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import hmac
+import json
 import importlib
 from importlib import metadata as importlib_metadata
 import os
@@ -253,6 +255,31 @@ async def ensure_provider_source(manager, *, before_write=None):
         return source["id"]
 
 
+async def _request_data(request):
+    limit = 16 * 1024
+    headers = getattr(request, "headers", {})
+    length = headers.get("content-length", headers.get("Content-Length"))
+    if length is not None:
+        value = str(length)
+        if not value.isascii() or not value.isdigit() or len(value) > 16 or int(value) > limit:
+            raise AgyError("CONFIG", "请求长度无效或过长。")
+    stream = getattr(request, "stream", None)
+    if callable(stream):
+        raw = bytearray()
+        async for chunk in stream():
+            if len(raw) + len(chunk) > limit:
+                raise AgyError("CONFIG", "请求过长。")
+            raw.extend(chunk)
+    else:
+        raw = await request.body()
+        if len(raw) > limit:
+            raise AgyError("CONFIG", "请求过长。")
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        raise AgyError("CONFIG", "请求必须是有效 JSON。") from None
+
+
 class Onboarding:
     def __init__(self, context, settings, config=None):
         self.context, self.settings = context, settings
@@ -268,7 +295,9 @@ class Onboarding:
         self.cli_revision = 0
         self.result = None
         self.action_error = ""
-        self.login = LoginFlow(settings, self.root, self._check)
+        self.auth_epoch = 0
+        self.owner_key = secrets.token_bytes(32)
+        self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
         self.routes = []
         self.overrides = OverrideObservations()
         self.override_hook = self.overrides.changed
@@ -285,9 +314,32 @@ class Onboarding:
         if self.busy or self.login.busy:
             raise AgyError("BUSY", "检测、登录或保存正在进行，请等待完成。")
 
+    def _login_owner(self, request):
+        # 宿主附带会话身份时仅保存其带密钥摘要；旧式请求仍以管理员身份绑定。
+        headers = getattr(request, "headers", {})
+        session = (getattr(request, "session_id", None) or headers.get("Authorization")
+                   or headers.get("authorization")
+                   or getattr(request, "cookies", {}).get("astrbot_dashboard_jwt"))
+        if session:
+            return request.username, hmac.digest(self.owner_key, session.encode(), "sha256")
+        return request.username
+
+    def _auth_changed(self):
+        self.auth_epoch += 1
+        self.cached_models.clear()
+        self.efforts_by_model.clear()
+        self.report = {"status": "pending", "stage": "authentication"}
+        self.quota.invalidate()
+        try:
+            from .provider import active_instances
+        except ImportError:
+            return
+        for inst in active_instances():
+            inst.runtime.invalidate_model_cache()
+
     def _known_models(self):
         models = self.report.get("models")
-        if isinstance(models, list) and models:
+        if self.report.get("status") == "passed" and isinstance(models, list) and models:
             return models
         return self.cached_models
 
@@ -465,7 +517,11 @@ class Onboarding:
             invalidated = False
             self.report = {"status": "checking", "stage": "discovery"}
 
+        epoch = self.auth_epoch
+
         def progress(report):
+            if epoch != self.auth_epoch:
+                return
             if is_stale():
                 self._clear_cli_report()
                 return
@@ -478,12 +534,16 @@ class Onboarding:
 
         report = await probe(self.settings, details=True, model=model, effort=effort,
                              progress=progress, on_discovery=discovered)
+        if epoch != self.auth_epoch:
+            raise AgyError("MODEL", "登录状态已变化，请重新检测。")
         if report.get("error_code") == "CLI_CHANGED" or is_stale():
             self._clear_cli_report()
             return self.report
         self.report = report
         self._invalidate_changed_cli()
         if self.report.get("error_code") == "CLI_CHANGED":
+            return self.report
+        if self.report.get("status") != "passed":
             return self.report
         models = self.report.get("models")
         if isinstance(models, list) and models:
@@ -655,21 +715,16 @@ class Onboarding:
         known_ids = {row["id"] for row in self._known_models()}
         model_changed = current["model"] != model
         effort_changed = current["thought_level"] != effort
-        cached_efforts = self.efforts_by_model.get(model, [])
-        needs_probe = (
-            (model_changed and model not in known_ids)
-            or (
-                effort != "default"
-                and (model_changed or effort_changed)
-                and effort not in cached_efforts
-            )
-        )
-        if needs_probe:
-            actual_effort = self.settings.thought_level if effort == "default" else effort
+        actual_effort = self.settings.thought_level if effort == "default" else effort
+        probed = False
+        if model not in known_ids or (
+            actual_effort != "default" and actual_effort not in self.efforts_by_model.get(model, ())
+        ):
+            probed = True
             report = await self._check(model, actual_effort)
             if report.get("status") != "passed":
                 raise AgyError(report.get("error_code", "LOCAL"), "配置前检查未通过。")
-        cli_identity = self.report_identity if model_changed or effort_changed else None
+        cli_identity = self.report_identity if (probed or model_changed or effort_changed) else None
         check_cli = (
             (lambda: self._require_cli_identity(cli_identity))
             if cli_identity is not None
@@ -780,10 +835,7 @@ class Onboarding:
             if action != "status":
                 if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
                     raise AgyError("CONFIG", "此操作需要 JSON 请求。")
-                raw = await request.body()
-                if len(raw) > 16384:
-                    raise AgyError("CONFIG", "请求过长。")
-                data = await request.json(default={})
+                data = await _request_data(request)
                 if (
                     not isinstance(data, dict)
                     or not isinstance(data.get("csrf"), str)
@@ -794,6 +846,8 @@ class Onboarding:
                 model = data.get("model", "")
                 if not isinstance(model, str) or len(model) > 1024:
                     raise AgyError("CONFIG", "模型 ID 无效。")
+                if any(key in data and not isinstance(data[key], str) for key in ("effort", "tools_mode")):
+                    raise AgyError("CONFIG", "思考档位和工具模式必须为字符串。")
                 if action == "tool-policy":
                     return json_response(self.save_policy(data), headers=WEB_HEADERS)
                 if action == "quota-refresh":
@@ -876,12 +930,11 @@ class Onboarding:
                     self._available()
                     self.result, self.action_error = None, ""
                     self.report = {"status": "pending", "stage": "authentication"}
-                    self.quota.invalidate()
-                    self.login.start(request.username)
+                    self.login.start(self._login_owner(request))
                 elif action == "login-code":
-                    await self.login.submit(request.username, data.get("ticket", ""), data.get("code"))
+                    await self.login.submit(self._login_owner(request), data.get("ticket", ""), data.get("code"))
                 elif action == "login-cancel":
-                    await self.login.cancel(request.username, data.get("ticket", ""))
+                    await self.login.cancel(self._login_owner(request), data.get("ticket", ""))
                 elif action == "apply":
                     self.start_apply(
                         model,
@@ -890,7 +943,7 @@ class Onboarding:
                         data.get("tools_mode"),
                         data.get("create_only", False),
                     )
-            return json_response(self.snapshot(request.username), headers=WEB_HEADERS)
+            return json_response(self.snapshot(self._login_owner(request)), headers=WEB_HEADERS)
         except AgyError as exc:
             status_code = 400
             if exc.code == "BUSY":

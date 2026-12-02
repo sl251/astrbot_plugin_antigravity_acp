@@ -7,6 +7,14 @@ from pathlib import Path
 from .errors import AgyError
 
 
+def _reparse_point(info):
+    # Windows 上缺少属性也不能证明路径安全。
+    return os.name == "nt" and (
+        getattr(info, "st_file_attributes", None) is None
+        or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def bridge_auth(isolated_home: Path) -> None:
     """Validate a same-user file backend and link it into an isolated session.
 
@@ -26,7 +34,7 @@ def bridge_auth(isolated_home: Path) -> None:
                 info = directory.lstat()
             except FileNotFoundError:
                 return  # Missing official files defer to the native keyring.
-            if not stat.S_ISDIR(info.st_mode):
+            if not stat.S_ISDIR(info.st_mode) or _reparse_point(info):
                 raise ValueError
             if uid is not None and (info.st_uid != uid or info.st_mode & 0o022):
                 raise ValueError
@@ -38,8 +46,9 @@ def bridge_auth(isolated_home: Path) -> None:
             not stat.S_ISREG(info.st_mode)
             or info.st_size == 0
             or info.st_nlink != 1
-            or (uid is not None and info.st_uid != uid)
+            or _reparse_point(info)
             or info.st_mode & 0o022
+            or (uid is not None and (info.st_uid != uid or info.st_mode & 0o077))
             or not info.st_mode & stat.S_IRUSR
         ):
             raise ValueError

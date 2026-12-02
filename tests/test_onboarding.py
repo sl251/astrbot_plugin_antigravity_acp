@@ -106,7 +106,7 @@ class FakeManager:
         merged = self.get_merged_provider_config(config)
         if not merged.get("enable"):
             return
-        inst = types.SimpleNamespace(provider_config=deepcopy(merged))
+        inst = types.SimpleNamespace(provider_config=deepcopy(merged), get_model=lambda: merged.get("model", ""))
         self.inst_map[config["id"]] = inst
         self.provider_insts.append(inst)
         if not self.curr_provider_inst:
@@ -436,11 +436,17 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         self.request.json = AsyncMock()
         csrf = self.service.csrf
         for force in (None, 0, 1, "false", [], {}):
-            self.request.json.return_value = {"csrf": csrf, "force": force}
+            payload = {"csrf": csrf, "force": force}
+            self.request.body.return_value = json.dumps(payload).encode()
+            self.request.json.return_value = payload
             self.assert_web_error(await handler(), 400, "CONFIG")
-        self.request.json.return_value = {"csrf": "expired", "force": False}
+        bad_csrf = {"csrf": "expired", "force": False}
+        self.request.body.return_value = json.dumps(bad_csrf).encode()
+        self.request.json.return_value = bad_csrf
         self.assert_web_error(await handler(), 403, "CSRF_EXPIRED")
-        self.request.json.return_value = {"csrf": csrf, "force": False}
+        good = {"csrf": csrf, "force": False}
+        self.request.body.return_value = json.dumps(good).encode()
+        self.request.json.return_value = good
         with patch.object(type(self.service.login), "busy", True):
             self.assert_web_error(await handler(), 409, "LOGIN_BUSY")
         self.service.quota.refresh.assert_not_awaited()
@@ -809,6 +815,47 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(bad["status_code"], 400)
+
+    async def test_auth_epoch_discards_catalog_and_unchanged_edit_probes(self):
+        await self.apply()
+        pid = self.service.result["provider_id"]
+        self.service.efforts_by_model["gemini-test"] = ["low"]
+        self.service._auth_changed()
+        self.assertEqual(self.service.auth_epoch, 1)
+        self.assertEqual(self.service._known_models(), [])
+        self.assertEqual(self.service.efforts_by_model, {})
+        self.service._check.reset_mock()
+        self.service._check.return_value = {"status": "failed", "error_code": "MODEL"}
+        with self.assertRaises(AgyError):
+            await self.service._update_provider(pid, "gemini-test", "default", "tools")
+        self.service._check.assert_awaited_once()
+
+    async def test_session_bound_code_cancel_and_invalid_update_types(self):
+        req = self.request
+        req.session_id = "first-session"
+        with patch.object(self.service.login, "_run", side_effect=lambda: None) as run:
+            # 保持任务活跃，验证另一个同名管理员会话无法获得 ticket。
+            import asyncio
+            async def wait():
+                await asyncio.Event().wait()
+            run.side_effect = wait
+            await self.call("login")
+            ticket = self.service.login.ticket
+            self.assertTrue(ticket)
+            self.assertEqual(self.service.auth_epoch, 1)
+            req.session_id = "second-session"
+            self.assertEqual((await self.call("status"))["data"]["login"]["ticket"], "")
+            for action in ("login-code", "login-cancel"):
+                response = await self.call(action, {"csrf": self.service.csrf, "ticket": ticket, "code": "sample"})
+                self.assertEqual(response["status_code"], 400)
+                self.assertTrue(self.service.login.busy)
+            req.session_id = "first-session"
+            self.assertEqual((await self.call("login-cancel", {"csrf": self.service.csrf, "ticket": ticket}))["status_code"], 200)
+            self.assertEqual(self.service.auth_epoch, 2)
+        for field in ("model", "tools_mode", "effort"):
+            data = dict(csrf=self.service.csrf, provider_id="p", model="m", effort="low", tools_mode="chat")
+            data[field] = []
+            self.assertEqual((await self.call("provider-update", data))["status_code"], 400)
 
     async def test_provider_update_preserves_id_recomputes_modalities_and_repair_fixes_drift(self):
         self.service.settings = Settings(enable_tools=True, enable_images=True, thought_level="medium")

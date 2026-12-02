@@ -300,6 +300,7 @@ class FailureEventsAndReadOnlyTests(unittest.IsolatedAsyncioTestCase):
             ],
         }
         (self.root / "failure-events-v1.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+        (self.root / "failure-events-v1.json").chmod(0o600)
         with patch("agy_provider.failure_events.time.time", return_value=now):
             journal = FailureJournal(self.root, MONITOR_ERROR_CODES)
             self.addCleanup(journal.close)

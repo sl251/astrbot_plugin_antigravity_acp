@@ -7,7 +7,7 @@ import math
 import os
 import re
 import secrets
-import stat
+from .turn_history import _private_path
 import time
 from datetime import datetime, timezone
 
@@ -55,7 +55,9 @@ class FailureJournal:
         self.timer = None
         try:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if root.is_symlink():
+            if not _private_path(root.lstat(), directory=True):
+                raise OSError
+            if os.path.lexists(self.temp) and not _private_path(self.temp.lstat()):
                 raise OSError
             self.temp.unlink(missing_ok=True)
             self._load()
@@ -89,15 +91,15 @@ class FailureJournal:
             before = self.path.lstat()
         except FileNotFoundError:
             return
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        if not _private_path(before):
             raise OSError
         if before.st_size > MAX_BYTES:
             raise ValueError
         fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            if not os.path.samestat(info, before) or info.st_nlink != 1:
-                raise ValueError
+            if not os.path.samestat(info, before) or not _private_path(info):
+                raise OSError
             data = stream.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ValueError
@@ -122,7 +124,8 @@ class FailureJournal:
         # Fixed staging name bounds crash residue. Never follow an existing
         # file or link for writing. Replace the committed snapshot atomically.
         try:
-            if self.path.parent.is_symlink():
+            if (not _private_path(self.path.parent.lstat(), directory=True)
+                    or os.path.lexists(self.path) and not _private_path(self.path.lstat())):
                 raise OSError
             while True:
                 payload = json.dumps({"salt": self.salt.hex(), "events": self.rows},

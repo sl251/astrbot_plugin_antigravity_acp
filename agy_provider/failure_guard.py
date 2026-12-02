@@ -87,7 +87,7 @@ class FailureGuard:
         session_key: str | None,
     ) -> tuple | None:
         if isinstance(logical_request_id, str) and logical_request_id:
-            return (provider_id, "req", logical_request_id)
+            return (provider_id, "req", session_key, logical_request_id)
         if session_key and request_fingerprint:
             return (provider_id, "sess", session_key, request_fingerprint)
         # Never deduplicate across anonymous users lacking both session and request ID.

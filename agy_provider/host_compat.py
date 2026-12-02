@@ -179,6 +179,21 @@ def _owned(provider, state):
     return state.enabled and getattr(provider, "agy_plugin_owner", None) == state.owner
 
 
+class _SummaryProvider:
+    """两版宿主压缩器只使用配置、模型名和无工具文本生成。"""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.provider_config = provider.provider_config
+
+    def get_model(self):
+        return self.provider.get_model()
+
+    async def text_chat(self, **kwargs):
+        kwargs["tool_choice"] = "none"
+        return await self.provider.text_chat(**kwargs)
+
+
 class _AcpContextCounter:
     def __init__(self, counter, runner, state):
         self.counter = counter
@@ -275,12 +290,15 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
         bound = signature.bind(self, *args, **kwargs)
         self._agy_mixed_run = None
         provider = bound.arguments.get("provider")
+        compressor = bound.arguments.get("llm_compress_provider")
+        if _owned(compressor, state):
+            bound.arguments["llm_compress_provider"] = _SummaryProvider(compressor)
         uses_acp = _owned(provider, state)
         fallback_providers = bound.arguments.get("fallback_providers") or ()
         if not uses_acp and not any(
             _owned(candidate, state) for candidate in fallback_providers
         ):
-            return await state.reset(self, *args, **kwargs)
+            return await state.reset(*bound.args, **bound.kwargs)
         if "custom_token_counter" in signature.parameters:
             counter = bound.arguments.get("custom_token_counter")
             if counter is None:
@@ -303,8 +321,7 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
         request = bound.arguments["request"]
         original_id = getattr(request, "session_id", None)
         temporary_id = None
-        if not (original_id or getattr(request, "conversation_id", None)
-                or getattr(getattr(request, "conversation", None), "cid", None)):
+        if not (original_id or getattr(getattr(request, "conversation", None), "cid", None)):
             # A request may be shared by nested runners; never write onto the
             # caller's object, model or global config. Each reset owns one ID.
             request = copy.copy(request)

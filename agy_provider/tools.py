@@ -345,8 +345,7 @@ class ToolSnapshot:
                 wire_schema = _sanitize_for_gemini(copy.deepcopy(schema))
                 validate_schema(wire_schema)
             except AgyError as exc:
-                label = name if isinstance(name, str) and name else "<unnamed>"
-                self.skipped.append(f"{label}: {exc}")
+                self.skipped.append(exc.code)
                 continue
             self.to_host[wire] = name
             self.to_host_schema[wire] = schema

@@ -160,7 +160,11 @@ def quota_text(data, *, now=None):
 def usage_text(data):
     """将本地每日用量快照格式化为精简可读的统计与 28 天热力图。"""
     days = data["days"]
+    partial = bool(data.get("partial_data"))
+    partial_days = data.get("partial_days") or []
     if not days:
+        if partial:
+            return "所选区间存在本地统计写入失败，暂无完整用量记录。"
         return "所选区间没有本地用量记录。"
 
     def known(key):
@@ -179,6 +183,11 @@ def usage_text(data):
         f"输出 {_format_count(known('output_tokens'))} · "
         f"合计 {_format_count(known('total_tokens'))}",
     ]
+    if partial:
+        if partial_days:
+            lines.append(f"注意：所选区间有 {len(partial_days)} 天存在写入失败，以下统计可能不完整。")
+        else:
+            lines.append("注意：所选区间存在写入失败记录，以下统计可能不完整。")
     if isinstance(unknown_turns, int) and unknown_turns > 0:
         lines.append(f"另有 {unknown_turns} 轮用量未知")
 

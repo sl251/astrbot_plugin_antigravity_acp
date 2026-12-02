@@ -23,6 +23,9 @@ from agy_provider.routing import (
     OverrideObservations,
     dashboard_admin,
     delete_acp_provider,
+    disable_provider,
+    repair_acp_providers,
+    inspect_acp_provider,
     enable_provider,
     provider_impact,
     routing_snapshot,
@@ -584,6 +587,12 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         }).encode("utf-8")
         await service.handle("provider-toggle")
         await service.job
+        self.assertEqual(service.action_error, "REFERENCE_BLOCKED")
+        self.assertIn("acp_tools", manager.inst_map)
+        # 引用它的 profile 必须先由管理员处置。
+        manager.acm.confs["profile_b"]["agent_runner"]["config"]["model"]["provider_id"] = "zhipu_vlm"
+        await service.handle("provider-toggle")
+        await service.job
         self.assertTrue(service.result["applied"])
         self.assertNotIn("acp_tools", manager.inst_map)
         self.assertEqual(manager.acm.default_conf["agent_runner"]["config"]["model"]["provider_id"], "acp_disabled")
@@ -664,6 +673,69 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(obs_snap["last_observed_provider_id"], "acp_tools")
         self.assertEqual(obs_snap["last_observed_scope"], "plugin_only")
         self.assertIsNotNone(obs_snap["last_observed_at"])
+
+    async def test_offboard_preflight_never_writes_and_rollback_restores_instance(self):
+        manager = self.Manager(self.conf_file, self._initial_config())
+        await select_default(manager, "acp_tools")
+        conf = manager.acm.default_conf
+        original = copy.deepcopy(dict(conf))
+        before = self.conf_file.read_bytes()
+        observations = OverrideObservations()
+        with patch.object(conf, "save_config", wraps=conf.save_config) as save:
+            for action in (disable_provider, delete_acp_provider):
+                for replacement, force in (("acp_tools", True), ("acp_chat", True), ("zhipu_vlm", False)):
+                    with self.assertRaises(AgyError):
+                        await action(manager, "acp_tools", migrate_default_to=replacement, force_confirm=force)
+                self.assertEqual(dict(conf), original)
+                self.assertIs(manager.curr_provider_inst, manager.inst_map["acp_tools"])
+            save.assert_not_called()
+
+        old_terminate = manager.terminate_provider
+        async def terminate_then_fail(pid):
+            await old_terminate(pid)
+            raise OSError
+        with patch.object(manager, "terminate_provider", side_effect=terminate_then_fail):
+            with self.assertRaises(AgyError):
+                await delete_acp_provider(manager, "acp_tools", migrate_default_to="zhipu_vlm", force_confirm=True)
+        self.assertEqual(self.conf_file.read_bytes(), before)
+        self.assertEqual(dict(conf), original)
+        self.assertIs(manager.curr_provider_inst, manager.inst_map["acp_tools"])
+        self.assertEqual(manager.default_chat_provider_id, "acp_tools")
+
+        # 将全局默认切换为非 ACP 实例，验证仅在非默认 profile 持有主项时不会篡改全局默认。
+        conf["agent_runner"]["config"]["model"]["provider_id"] = "zhipu_vlm"
+        conf.save_config()
+        manager.curr_provider_inst = manager.inst_map["zhipu_vlm"]
+        manager.default_chat_provider_id = "zhipu_vlm"
+        manager.acm.confs["profile"] = {"agent_runner": {"runner_type": "local", "config": {
+            "model": {"provider_id": "acp_tools"}}}}
+        impact = provider_impact(manager, "acp_tools", observations)
+        self.assertEqual(impact["references"]["global_primary"], 0)
+        self.assertEqual(impact["references"]["profile_primary"], 1)
+        self.assertFalse(impact["requires_migration"])
+        with patch.object(conf, "save_config") as save:
+            with self.assertRaisesRegex(AgyError, "profile"):
+                await disable_provider(manager, "acp_tools", migrate_default_to="acp_chat", force_confirm=True)
+            save.assert_not_called()
+
+    async def test_model_only_drift_is_verified_after_reload(self):
+        manager = self.Manager(self.conf_file, self._initial_config())
+        settings = Settings(enable_tools=True)
+        row = next(r for r in manager.providers_config if r["id"] == "acp_tools")
+        row["model_config"] = {"model": row.pop("model")}
+        row["modalities"] = ["text", "tool_use"]
+        with patch.object(_Provider, "get_model", lambda inst: inst.provider_config.get("model") or
+                          inst.provider_config["model_config"]["model"]):
+            await manager.reload(row)
+            manager.inst_map["acp_tools"].get_model = lambda: "stale"
+            self.assertIn("RUNTIME_CONFIG_DRIFT", inspect_acp_provider(manager, row, settings)["config_errors"])
+            with patch.object(manager, "reload", new_callable=AsyncMock):
+                with self.assertRaisesRegex(AgyError, "不匹配"):
+                    await repair_acp_providers(manager, settings, provider_id="acp_tools")
+            self.assertEqual(await repair_acp_providers(manager, settings, provider_id="acp_tools"), ["acp_tools"])
+            self.assertEqual(await repair_acp_providers(manager, settings, provider_id="acp_tools"), [])
+        manager.acm.default_conf["agent_runner"] = {}
+        self.assertIsNone(routing_snapshot(manager)["non_default_profile_overrides"])
 
     def test_dashboard_admin_fails_closed(self):
         manager = types.SimpleNamespace(acm=types.SimpleNamespace(default_conf={"dashboard": {"username": "admin"}}))

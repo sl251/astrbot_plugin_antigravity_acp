@@ -1,6 +1,8 @@
 """Native subprocess launch, capability checks and isolated agent files."""
 
 import asyncio
+import hmac
+import secrets
 from collections import OrderedDict
 import errno
 import json
@@ -255,6 +257,7 @@ class LaunchInfo:
     identity: tuple | None = None
 
 
+_DISCOVER_KEY = secrets.token_bytes(32)
 _DISCOVER_CACHE: OrderedDict[tuple, LaunchInfo] = OrderedDict()
 
 
@@ -383,7 +386,14 @@ async def discover(settings: Settings, *, refresh: bool = False) -> LaunchInfo:
         identity = binary_identity(binary)
         if identity is None:
             continue
-        key = (identity, settings.agy_customizations_mode, settings.proxy_mode, settings.proxy_url, capture)
+        key = (
+            identity,
+            settings.agy_customizations_mode,
+            settings.proxy_mode,
+            hmac.digest(_DISCOVER_KEY, settings.proxy_url.encode(), "sha256")
+            if settings.proxy_mode == "custom" else None,
+            capture,
+        )
         if not refresh and key in _DISCOVER_CACHE:
             _DISCOVER_CACHE.move_to_end(key)
             return _DISCOVER_CACHE[key]

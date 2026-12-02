@@ -243,12 +243,8 @@ class SafeModeRuleRewriteTests(unittest.TestCase):
             self.assertNotIn(mixed, logged)
 
     def test_combined_with_host_capability_removal(self):
-        exec_block = (
-            '<execution_environment runtime="local">\n'
-            "## Execution policy\n"
-            "Do not use host shell.\n"
-            "</execution_environment>"
-        )
+        from tests.test_system_prompt import LINUX
+        exec_block = f'<execution_environment runtime="local">\n## Shell and sessions\n{LINUX}\n</execution_environment>'
         source = (
             "Persona\n"
             + _tagged_safe_mode_block(_RULE_4)
