@@ -10,6 +10,7 @@ import re
 import statistics
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ REBUILD_REASON_PRIORITY = (
     "process_dead",
     "idle_expired",
     "pool_evicted",
+    "manual_rebuild",
     "runtime_restart",
     "cold_start",
     "system_changed",
@@ -157,17 +159,32 @@ def _valid_nonneg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def safe_model_id(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+/-]{0,191}", value):
+        return value
+    return None
+
+
+def session_turn_projection(record: dict) -> dict:
+    """本代最后一轮，只保留已结算的枚举与布尔字段。"""
+    fields = event_fields(record)
+    reasons = [r for r in REBUILD_REASON_PRIORITY if r in record["rebuild_reasons"]]
+    return {
+        "reused": record["reused"] is True,
+        "primary_reason": record["primary_reason"] if record["primary_reason"] in reasons else None,
+        "rebuild_reasons": reasons,
+        "history_relation": record["history_relation"] if record["history_relation"] in _VALID_HISTORY_RELATIONS else "unknown",
+        **{key: fields[key] for key in (
+            "tool_handed_off", "tool_result_supplied", "fallback_allowed", "fallback_reason",
+        )},
+    }
+
+
 def _history_stats(record: dict) -> dict:
     """Keep only the fields needed for statistics. Apply the same projection on read."""
     def choice(key, values, default=None):
         value = record.get(key)
         return value if isinstance(value, str) and value in values else default
-
-    def model_id(key):
-        value = record.get(key)
-        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+/-]{0,191}", value):
-            return value
-        return None
 
     reasons = record.get("rebuild_reasons")
     cache = record.get("cache_fields_present")
@@ -177,8 +194,8 @@ def _history_stats(record: dict) -> dict:
         value = record.get(key)
         counts[key] = value if type(value) is int and 0 <= value < 2**53 else None
     return {
-        "model": model_id("model") or "",
-        "negotiated_model": model_id("negotiated_model"),
+        "model": safe_model_id(record.get("model")) or "",
+        "negotiated_model": safe_model_id(record.get("negotiated_model")),
         "mode": choice("mode", {"chat", "tools"}, "unknown"),
         "status": choice("status", {"ok", "error", "cancelled", "short_circuited"}, "unknown"),
         "error_code": choice("error_code", MONITOR_ERROR_CODES, "UPSTREAM" if record.get("error_code") else None),
@@ -259,6 +276,7 @@ class TurnMeter:
         self._clock = tracker.clock
         self._started_at = self._clock()
         self._finished = False
+        self._session_ref = None
         self._usage: dict[str, int | None] | None = None
         self._usage_source: str | None = None
         # Content-429 candidate observability (docs/429 doc P1): heuristic
@@ -429,6 +447,11 @@ class TurnMeter:
     def finished(self) -> bool:
         return self._finished
 
+    def bind_session(self, session):
+        # 工具续轮有多个结算出口。只有仍属于原代的结算可以更新会话。
+        self._session_ref = weakref.ref(session)
+        session.settling_meter = self
+
     def finish(self, *, status: str, error_code: str | None = None) -> dict | None:
         if self._finished:
             return None
@@ -534,6 +557,11 @@ class TurnMeter:
                 "attempt": self._retry_attempt,
             }
         self._tracker.record_turn(record)
+        session = self._session_ref() if self._session_ref else None
+        if session is not None and session.settling_meter is self:
+            session.last_turn = session_turn_projection(record)
+            session.settling_meter = None
+        self._session_ref = None
         return record
 
 
@@ -891,6 +919,7 @@ _REASON_LABELS = {
     "process_dead": "子进程已退出",
     "idle_expired": "空闲超时回收",
     "pool_evicted": "会话池淘汰",
+    "manual_rebuild": "手动重建",
     "runtime_restart": "实例重启",
     "cold_start": "冷启动",
     "system_changed": "系统提示变更",

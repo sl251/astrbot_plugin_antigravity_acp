@@ -70,22 +70,22 @@ class AuditConcurrencyProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async def wait_closed(self):
                     nonlocal calls
                     calls += 1
-                    if calls == 1:
+                    if calls <= 2:
                         raise OSError("transient close error")
 
             broker.server = FlakyServer()
             session = Session(broker=broker)
             runtime.sessions["k1"] = session
 
-            # 首次 Runtime.close() 失败，槽位仍在 retiring
+            # 首次 Runtime.close() 内部会做一次有界重试（共 2 次调用），均失败后槽位仍在 retiring
             with self.assertRaises(OSError):
                 await runtime.close()
-            self.assertEqual(calls, 1)
+            self.assertEqual(calls, 2)
             self.assertEqual(len(runtime.retiring), 1)
 
             # 第二次 Runtime.close() 必须真正重试底层 wait_closed() 并彻底清空 retiring
             await runtime.close()
-            self.assertEqual(calls, 2)
+            self.assertEqual(calls, 3)
             self.assertEqual(len(runtime.retiring), 0)
 
     async def test_pool02_failed_eviction_releases_reservation_for_healthy_victim(self):

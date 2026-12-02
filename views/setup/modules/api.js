@@ -96,7 +96,7 @@ export function createApi(bridge, {setTimeout, clearTimeout}) {
 
   return {
     ready: () => withDeadline(() => bridge.ready(), 15_000, "BRIDGE_TIMEOUT"),
-    get: path => withDeadline(() => bridge.apiGet(path), 20_000, "READ_TIMEOUT"),
+    get: (path, params) => withDeadline(() => params === undefined ? bridge.apiGet(path) : bridge.apiGet(path, params), 20_000, "READ_TIMEOUT"),
     post: (path, body, {readOnly = false} = {}) => withDeadline(() => bridge.apiPost(path, body),
       readOnly ? 20_000 : 180_000, readOnly ? "READ_TIMEOUT" : "WRITE_TIMEOUT"),
     // SDK 没有取消接口。页面退出只取消本地等待与定时器。

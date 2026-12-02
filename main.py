@@ -310,7 +310,7 @@ class AgyProviderPlugin(Star):
         if warning := self.setup_service.command_scope_warning():
             logger.warning(warning)
         self.setup_service.register()
-        self.monitor_service = Monitoring(self.context, self.setup_service.quota)
+        self.monitor_service = Monitoring(self.context, self.setup_service.quota, session_scope=self.setup_service.csrf)
         self.monitor_service.register()
         active_names = {inst.runtime.root.name for inst in active_instances()}
         self.cleanup_stop.clear()
@@ -324,6 +324,11 @@ class AgyProviderPlugin(Star):
     async def terminate(self):
         self.stopping = True
         failures = []
+        # 首次让出事件循环前关闭准入，等待池锁的请求也会在锁内复核。
+        if self.setup_service:
+            self.setup_service.closed = True
+        if self.monitor_service:
+            self.monitor_service.closed = True
         if self.cleanup_task:
             self.cleanup_stop.set()
             try:

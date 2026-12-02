@@ -3,7 +3,7 @@ import {activeLogin, formatCompactTokens, formatDuration, formatEffortBadge, for
   monitorAgo, monitorCount, monitorPercent, monitorShortTime, monitorTime, panelRouting, toolsModeLabels,
   turnStatusLabels} from "./formatters.js";
 
-export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, setTimeout, clearTimeout, action, switchTab, recover, onSnapshot, onDenied}) {
+export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, setTimeout, clearTimeout, action, switchTab, recover, sessions, onSnapshot, onDenied}) {
   let monitorTimer, monitorSnapshot, monitorSignature, monitorPending;
   let monitorRefreshQueued = false, historyRefreshQueued = false, providerWriting = false, monitorReadRev = 0;
   const listSignatures = new WeakMap();
@@ -338,6 +338,7 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
     if (![1, 2].includes(data?.schema_version) || !Array.isArray(data.instances)
       || data.instances.some(row => !row || typeof row !== "object")) throw new Error("monitor schema");
     renderRouting(panelRouting(store.setup?.routing, data.routing));
+    sessions?.syncInstances(data.instances);
     const providerMeta = store.setup?.providers || [];
     const signature = JSON.stringify([data.instances, data.routing, providerMeta]);
     if (monitorSignature === signature) {
@@ -396,6 +397,7 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
         const maxSess = pool ? monitorCount(pool.max_sessions) : "未知";
         const liveProc = monitorCount(pool?.live_processes);
         card.append(el("p", "monitor-empty", `已就绪，近 24h 暂无请求样本 · 会话 ${activeSess} / ${maxSess} · 存活进程 ${liveProc}`));
+        if (row.enabled && row.instance_id && sessions) card.append(sessions.sessionDisclosure(row.instance_id));
       } else {
         const overview = el("div", "monitor-overview");
 
@@ -433,6 +435,7 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
           ),
         );
         overview.append(grid);
+        if (row.enabled && row.instance_id && sessions) overview.append(sessions.sessionDisclosure(row.instance_id));
 
         const tokenChart = renderTokenChart(summary);
         const latencyChart = renderLatencyChart(recent);
@@ -464,6 +467,7 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
   }
 
   function invalidate({clear = false} = {}) {
+    sessions?.closeSessions();
     clearTimeout(monitorTimer);
     monitorPending = null;
     monitorRefreshQueued = historyRefreshQueued = false;
@@ -517,6 +521,9 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
       $("monitor").dataset.stale = "true";
       badge("monitor-badge", "数据过期", "error");
       denied = isAuthDeniedError(error);
+      if (denied || ["CLOSED", "CSRF_EXPIRED"].includes(parsed.code) || parsed.status === 503) {
+        sessions?.closeSessions();
+      }
       if (denied) {
         $("monitor-message").textContent = "无权读取监控或登录已过期，请使用 AstrBot 管理员账号登录后刷新。";
         $("monitor-instances").replaceChildren();

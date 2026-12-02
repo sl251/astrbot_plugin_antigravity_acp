@@ -171,6 +171,7 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
                 set(a),
                 {
                     "provider_id",
+                    "instance_id",
                     "provider_tag",
                     "model",
                     "enabled",
@@ -278,6 +279,9 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(stop_diagnostics)
         self.service.quota = QuotaService(Settings())
         self.service.quota.refresh = AsyncMock()
+        # 会话端点要求明确的单实例查询，复用相同管理员鉴权矩阵。
+        inst = self.instance("one")
+        self.request.query = types.SimpleNamespace(keys=lambda: ["instance"], getlist=lambda key: [inst.admin_id])
         self.service.register()
         for path, handler, methods, _ in self.context.registered_web_apis:
             self.assertEqual(methods, ["GET"])

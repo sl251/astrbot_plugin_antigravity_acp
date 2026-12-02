@@ -56,6 +56,12 @@ AstrBot 4.29.4 可在一条 `role=tool` 结果后附一条图片 `role=user` 消
 - [views/setup/](../views/setup/) 直接分发原生 HTML/CSS/JS，由 `AstrBotPluginView` 提供相对接口。设置页不访问父页面 DOM 或 Dashboard token，本地存储仅用于非敏感主题偏好。默认页为运行监控，其余为模型管理、环境与认证、工具权限。受限 iframe 的复制降级见[排障](troubleshooting.md#工具图片与监控)。[onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 查询服务。
 
+### 单会话受控退役
+
+每个 runtime 独立生成 32 字节管理密钥。稳定会话创建及原地重开之初生成随机 128 位代次，只在内存保存本代最近结算的安全投影。管理句柄以 HMAC 绑定用途、插件加载、实例 ID、代次和单调时钟的 60 秒截止值。匿名聊天与目录探测租约在整个退役期间均保持临时标记。面板收起、离开监控页、隐藏或插件重载即丢弃句柄。历史库、失败摘要和复制报告各自沿用原有投影。[接口契约](api.md#当前会话与受控重建)
+
+写请求取得池锁后复核服务、唯一启用配置、当前实例和会话代次。在同一事件循环内检查租约、工具轮、入口、退役、预留以及回填和收尾保护，然后同步调用 `_retire(key, session, "manual_rebuild")`。锁外屏蔽 HTTP 取消，runtime 持有清理任务。退役槽在成功清理前继续计入容量，同 key 新请求按原排队期限等待，其他现有会话仍可获租约。清理失败由 sweeper 或 shutdown 汇合重试。下一次正常消息按宿主历史冷启动，在退役原因的保留期内记录 `manual_rebuild`。管理操作只回收目标 ACP 资源，宿主聊天历史、配置、工具账本和防重放守卫沿用原状态。[管理路径](../agy_provider/session_admin.py)
+
 ### 监控明细存储
 
 | 数据 | 存储与故障行为 |

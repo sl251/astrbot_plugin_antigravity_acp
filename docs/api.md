@@ -10,8 +10,9 @@
 | --- | --- |
 | 401 | `UNAUTHENTICATED`（无面板会话） |
 | 403 | `FORBIDDEN`（身份不符）、`CSRF_EXPIRED` |
-| 409 | `BUSY`（操作冲突）、`LOGIN_BUSY`（额度查询遇到登录中） |
-| 503 | `CLOSED`（`monitor/*`、`setup/tool-policy`、`setup/quota-refresh`）、`STORAGE_UNAVAILABLE`、`QUOTA_UNAVAILABLE` |
+| 404 | `PROVIDER_NOT_FOUND`、`SESSION_NOT_FOUND` |
+| 409 | `BUSY`（操作冲突）、`TOOL_RESULT_PENDING`、`FINALIZATION_PENDING`、`PROVIDER_INACTIVE`、`LOGIN_BUSY` |
+| 503 | `CLOSED`（`monitor/*`、`setup/session-rebuild`、`setup/tool-policy`、`setup/quota-refresh`）、`CLEANUP_PENDING`、`STORAGE_UNAVAILABLE`、`QUOTA_UNAVAILABLE` |
 | 400 | `CONFIG`、`UNSUPPORTED` 等业务错误；原有 `setup/*` 停用时 `CLOSED` 也是 400 |
 | 500 | `INTERNAL`（本地操作失败） |
 
@@ -65,6 +66,23 @@ POST `setup/quota-refresh` 仅接受 `csrf` 与可选严格布尔值 `force`，�
 GET `monitor/status` 使用 schema v2，含 `routing`、失败摘要、窗口及 `instances`。每实例 `summary` 和 `recent_turns` 使用合并后的实时和已恢复样本；保留最多 100 轮，接口返回最近 20 轮。`/agy cost` 同源。`historical: true` 表示已恢复样本，`history_storage` 为 `available` / `memory_only`，未加载为 `null`。`pool`、`latest_context` 与运行状态来自当前 runtime。缺失用量保持 `null`，复用率按实际发出的轮次计算。额度查询不进入生成统计。[落盘字段、保留期限及降级](architecture.md#监控明细存储)
 
 GET `monitor/turns` 使用 schema v1，仅由前端折叠明细面板按需读取（同样校验 Dashboard 管理员与 `no-store`、不触发任何 CLI 或模型请求），返回 `sampled_at`、`window` 及 `instances[].turns`（每实例近 24 小时最多 100 轮脱敏调用记录，最新在前，字段投影与 `recent_turns` 一致）。
+
+## 当前会话与受控重建
+
+GET `monitor/sessions?instance=...` 只接受一个由 `monitor/status.instances[].instance_id` 下发的加载期 32 位十六进制不透明实例标识（避免原始实例 ID 进入 GET URL 及访问日志）；重复、缺失或格式非法参数返回 `400 CONFIG`。返回 `200 {schema_version: 1, instance, sampled_at, sessions: [...]}`，时间为 UTC。仅枚举该实例内有稳定身份的会话及其退役项。标识不存在、配置缺失/重复或类型不符返回 `404 PROVIDER_NOT_FOUND`，实例未启用或未加载返回 `409 PROVIDER_INACTIVE`。
+
+| 每行字段 | 语义 |
+| --- | --- |
+| `session_tag`、`session_handle` | 当前代次的短标签和 60 秒有效的操作句柄。只显示短标签，完整句柄仅用于 POST 正文。 |
+| `state`、`client_alive` | 状态为 `idle/busy/retiring/cleanup_failed`，`client_alive` 按子进程退出状态观测，连接可用性单独约束上下文采样。 |
+| `busy`、`active_tool_turn`、`entry_locked`、`reserved` | 分别表示持有租约、已登记工具轮、入口占用、已有槽位预留。 |
+| `timed_out_tool_pending`、`finalization_pending` | 原工具结果或同一宿主运行的收尾仍受保护。 |
+| `selected_model`、`negotiated_model`、`context` | 本地选择与仍可归属的协商模型，未知为 `null`。上下文含 `context_used/context_window_size/observed_at`。 |
+| `completed_turns`、`reuse_count`、`idle_seconds` | 本代已完成轮数、首轮后的复用次数、距释放租约的空闲秒数。仅 `idle` 返回时长。单独的待回填或收尾标记仍允许统计空闲，但禁止退役。 |
+| `last_turn` | 本代最后一次结算的 `reused/primary_reason/rebuild_reasons/history_relation/tool_handed_off/tool_result_supplied/fallback_allowed/fallback_reason`。尚无结算时为 `null`。fallback 字段只说明结算时的资格。 |
+| `can_rebuild`、`block_code` | 采样时可否退役及阻止码，写入时重新检查。 |
+
+POST `setup/session-rebuild` 仅接受 JSON 对象 `{csrf, instance, session_handle, confirm: true}`，要求严格布尔确认。管理员、CSRF、16 KiB 上限和 `no-store` 契约同上。清理成功返回 `200 {state: "retired", next_open: "on_request"}`。目标占用或退役中返回 `409 BUSY`。工具结果待回填和收尾待认领分别返回 `409 TOOL_RESULT_PENDING`、`409 FINALIZATION_PENDING`。过期、验签失败、代次更替或实例替换统一返回 `404 SESSION_NOT_FOUND`。关闭期间返回 `503 CLOSED`，清理失败返回 `503 CLEANUP_PENDING`，槽位保留待后台或停机有界重试。面板在冲突或失效时重新取样，写请求由管理员单次确认触发。
 
 ## 每日用量
 

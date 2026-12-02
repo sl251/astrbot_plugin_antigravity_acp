@@ -4,20 +4,23 @@ import sqlite3
 from datetime import datetime, timezone
 
 from .onboarding import PLUGIN_NAME
+from .errors import AgyError
+from .session_admin import session_snapshot
 from .routing import dashboard_admin, routing_snapshot
 from .telemetry import MAX_HISTORY_TURNS, daily_snapshot, failure_snapshot
-from .web_errors import WEB_HEADERS, web_error
+from .web_errors import WEB_HEADERS, session_web_error, web_error
 
 
 class Monitoring:
-    def __init__(self, context, quota=None):
+    def __init__(self, context, quota=None, *, session_scope=""):
         self.context = context
         self.quota = quota
+        self.session_scope = session_scope
         self.closed = False
         self.routes = []
 
     def register(self):
-        for resource in ("status", "turns", "quota", "daily/30", "daily/90", "daily/365"):
+        for resource in ("status", "sessions", "turns", "quota", "daily/30", "daily/90", "daily/365"):
             async def handler(resource=resource):
                 return await self.handle(resource)
 
@@ -41,6 +44,19 @@ class Monitoring:
         if self.closed:
             return web_error("CLOSED", "插件已停用。", 503)
         try:
+            if resource == "sessions":
+                from .provider import session_admin_instance
+
+                query = request.query
+                ids = query.getlist("instance")
+                if set(query.keys()) != {"instance"} or len(ids) != 1:
+                    raise AgyError("CONFIG", "请选择一个实例。")
+                instance = session_admin_instance(manager, ids[0])
+                return json_response({
+                    "schema_version": 1, "instance": ids[0],
+                    "sampled_at": datetime.now(timezone.utc).isoformat(),
+                    "sessions": session_snapshot(instance.runtime, ids[0], self.session_scope),
+                }, headers=WEB_HEADERS)
             if resource == "quota":
                 if self.quota is None:
                     return web_error("QUOTA_UNAVAILABLE", "额度服务尚未就绪。", 503)
@@ -73,6 +89,10 @@ class Monitoring:
                 "instances": instance_monitor_snapshots(manager),
             }
             return json_response(payload, headers=WEB_HEADERS)
+        except AgyError as exc:
+            if resource == "sessions":
+                return session_web_error(exc)
+            return web_error("INTERNAL", "暂时无法读取监控数据。", 500)
         except Exception:
             return web_error("INTERNAL", "暂时无法读取监控数据。", 500)
 

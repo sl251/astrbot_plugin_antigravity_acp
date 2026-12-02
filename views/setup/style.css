@@ -641,6 +641,18 @@ h2 {
   color: var(--muted);
 }
 
+.session-list details {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.session-list summary { cursor: pointer; }
+.session-list summary .badge { margin: 0 6px; }
+.session-dialog { margin: auto; padding: 20px; max-width: min(26rem, 90vw); }
+.session-dialog:not([open]) { display: none; }
+.session-dialog::backdrop { background: rgb(0 0 0 / 38%); }
+
 .monitor-overview {
   display: flex;
   flex-direction: column;

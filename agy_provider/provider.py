@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import inspect
+import re
+import secrets
 from collections.abc import AsyncIterator
 from pathlib import Path
 from weakref import WeakSet
@@ -170,6 +172,37 @@ def instance_cost_snapshots() -> list[dict]:
     return rows
 
 
+def session_admin_instance(manager, instance_id, *, writing=False):
+    """按加载期生成的不透明实例标识定位当前运行实例，并核验宿主配置唯一性。"""
+    if not isinstance(instance_id, str) or not re.fullmatch(r"[0-9a-f]{32}", instance_id):
+        raise AgyError("CONFIG", "实例标识无效。")
+    loaded = [
+        (pid, inst) for pid, inst in manager.inst_map.items()
+        if isinstance(inst, AgyProvider) and getattr(inst, "admin_id", None) == instance_id
+    ]
+    if len(loaded) != 1:
+        if writing:
+            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
+        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
+    provider_id, inst = loaded[0]
+    if inst.provider_id != provider_id:
+        if writing:
+            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
+        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
+    matches = [row for row in manager.providers_config if row.get("id") == provider_id]
+    config = manager.get_merged_provider_config(matches[0]) if len(matches) == 1 else {}
+    if config.get("type") != PROVIDER_TYPE:
+        if writing:
+            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
+        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
+    # 沿用 AstrBot 4.29.4 的真值启用判定，避免 enable: 1 等合法配置被误判停用。
+    if not config.get("enable"):
+        raise AgyError("PROVIDER_INACTIVE", "实例尚未启用或加载。")
+    if inst.runtime.stopped:
+        raise AgyError("CLOSED", "实例正在关闭。")
+    return inst
+
+
 def _iter_acp_instance_states(manager):
     """枚举宿主已配置的所有 ACP 实例及其当前运行态解析结果。"""
     for config in list(manager.providers_config):
@@ -218,7 +251,10 @@ def instance_monitor_snapshots(manager) -> list[dict]:
                 latest_context["source"] = "acp_usage_update"
         history_now = inst.runtime.telemetry.clock() if active else None
         rows.append({
-            "provider_id": safe_label(provider_id), "provider_tag": provider_tag(provider_id), "model": model,
+            # 展示字段保持原 256 字符投影；管理请求使用加载期不透明 instance_id 避免完整 ID 进入 URL。
+            "provider_id": safe_label(provider_id),
+            "instance_id": inst.admin_id if active else None,
+            "provider_tag": provider_tag(provider_id), "model": model,
             "enabled": bool(merged.get("enable")),
             "tools_mode": tools_mode, "effective_mode": "tools" if effective_tools else "chat",
             "tools_enabled": bool(effective_tools),
@@ -318,6 +354,7 @@ class AgyProvider(Provider):
         super().__init__(provider_config, provider_settings)
         self.settings = _settings
         self.provider_id = str(provider_config.get("id", PROVIDER_TYPE))
+        self.admin_id = secrets.token_hex(16)
         self.set_model(
             str(
                 provider_config.get("model")

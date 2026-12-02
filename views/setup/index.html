@@ -387,6 +387,14 @@
       </section>
     </div>
 
+    <dialog id="session-confirm" class="card session-dialog" aria-labelledby="session-confirm-text">
+      <p id="session-confirm-text">释放这个 ACP 会话。下次消息将依据 AstrBot 历史重新建立连接。</p>
+      <div class="modal-foot">
+        <button id="session-cancel" class="btn btn-ghost" type="button" autofocus>取消</button>
+        <button id="session-submit" class="btn btn-danger-soft" type="button">确认重建</button>
+      </div>
+    </dialog>
+
     <!-- 弹窗 3：管理员指令帮助（按需展开，不占监控主页面） -->
     <div id="modal-commands" class="modal-backdrop" hidden>
       <section class="card modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="commands-title">

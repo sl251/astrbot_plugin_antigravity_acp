@@ -101,6 +101,8 @@ class Element {
     return this.hidden ? this : this.parentElement?.closest(selector) ?? null;
   }
   select() {this.selected = true;}
+  showModal() {this.open = true;}
+  close() {this.open = false;}
 }
 
 async function boot(initial = base(), hooks = {}) {
@@ -122,9 +124,9 @@ async function boot(initial = base(), hooks = {}) {
   const getRequests = [];
   const bridge = {
     ready: hooks.ready ?? (async () => ({})),
-    apiGet: async (endpoint) => {
+    apiGet: async (endpoint, params) => {
       getRequests.push(endpoint);
-      if (hooks.apiGet) return hooks.apiGet(endpoint);
+      if (hooks.apiGet) return hooks.apiGet(endpoint, params);
       return initial;
     },
     apiPost: async (endpoint, body) => {
@@ -385,12 +387,15 @@ function collectNodes(root) {
   return nodes;
 }
 
+const TEST_INSTANCE_ID = "0123456789abcdef0123456789abcdef";
+
 function monitorPayload(latestContext) {
   return {
     schema_version: 1,
     sampled_at: "2026-11-17T00:00:00+00:00",
     instances: [{
       provider_id: "agy-main",
+      instance_id: TEST_INSTANCE_ID,
       model: "gemini-test",
       enabled: true,
       tools_mode: "chat",
@@ -2914,7 +2919,7 @@ test("模块入口遍历所有原生模块、无循环依赖且全视图禁用 H
   }
   visit(new URL("app.js", setupDir));
   assert.deepEqual(seen, supported);
-  assert.equal(moduleNames.length, 14);
+  assert.equal(moduleNames.length, 15);
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
 });
 
@@ -3213,4 +3218,126 @@ test("plugin reload with same cli_revision closes open model modal and resets ca
   assert.equal(ui.get("model").value, "new-model");
   assert.equal(ui.get("effort").value, "default");
   ui.api.dispose();
+});
+
+function sessionData(handle, rows = [{}]) {
+  return {
+    schema_version: 1,
+    instance: TEST_INSTANCE_ID,
+    sessions: rows.map((row, index) => ({
+      session_tag: "tag-" + index,
+      session_handle: handle,
+      state: "idle",
+      can_rebuild: true,
+      completed_turns: 2,
+      idle_seconds: 13,
+      last_turn: {reused: false, primary_reason: "manual_rebuild"},
+      ...row,
+    })),
+  };
+}
+
+const sessionNodes = ui => collectNodes(ui.get("monitor-instances"));
+const sessionButton = (ui, label) => sessionNodes(ui).find(n => n.tag === "button" && n.textContent === label);
+
+test("查看当前会话按需展开，常规刷新不重取；确认、取消与双击均只作用于当前行", async () => {
+  const monitor = monitorPayload();
+  monitor.instances.push({...monitor.instances[0], provider_id: "off", instance_id: null, runtime_state: "configured"});
+  let reply, reads = 0;
+  const ui = await boot(base(), {
+    apiGet: async (ep, params) => {
+      if (ep === "monitor/status") return monitor;
+      if (ep !== "monitor/sessions") return base();
+      assert.deepEqual({...params}, {instance: TEST_INSTANCE_ID});
+      reads++;
+      return reads === 1 ? sessionData("private-handle", [{}, {can_rebuild: false, block_code: "BUSY"}]) : sessionData("", []);
+    },
+    apiPost: () => new Promise(resolve => { reply = resolve; }),
+  });
+  assert.equal(reads, 0);
+  assert.equal(sessionNodes(ui).filter(n => n.textContent === "查看当前会话").length, 1);
+  const toggle = sessionButton(ui, "查看当前会话");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  await toggle.onclick();
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  monitor.instances[0].pool.live_processes = 2;
+  await ui.api.refreshMonitor();
+  assert.equal(reads, 1);
+  assert.equal(sessionNodes(ui).filter(n => n.textContent === "重建").length, 1);
+  assert.ok(sessionNodes(ui).some(n => n.textContent.includes("手动重建")));
+  assert.ok(sessionNodes(ui).some(n => n.textContent.includes("未知模型")));
+  assert.ok(!sessionNodes(ui).some(n => JSON.stringify([n.textContent, n.attributes, n.dataset]).includes("private-handle")));
+  assert.ok(!JSON.stringify(ui.api.buildDiagnosticReport()).includes("private-handle"));
+  const rebuild = sessionButton(ui, "重建");
+  rebuild.onclick();
+  assert.equal(ui.get("session-confirm").open, true);
+  assert.match(html, /释放这个 ACP 会话。下次消息将依据 AstrBot 历史重新建立连接。/);
+  ui.get("session-cancel").onclick();
+  assert.equal(ui.requests.length, 0);
+  rebuild.onclick();
+  const posted = ui.get("session-submit").onclick();
+  rebuild.onclick();
+  await ui.get("session-submit").onclick();
+  assert.equal(ui.requests.length, 1);
+  assert.deepEqual({...ui.requests[0].body}, {csrf: "test-nonce", instance: TEST_INSTANCE_ID, session_handle: "private-handle", confirm: true});
+  assert.equal(ui.requests[0].endpoint, "setup/session-rebuild");
+  reply({state: "retired", next_open: "on_request"});
+  await posted;
+  assert.equal(reads, 2);
+  assert.ok(!sessionButton(ui, "重建"));
+  ui.api.dispose();
+});
+
+test("409 和 404 仅刷新列表，保留具体原因且不重试 POST", async () => {
+  for (const [code, label] of [["TOOL_RESULT_PENDING", "正在等待工具结果"], ["FINALIZATION_PENDING", "正在等待工具收尾"],
+                               ["BUSY", "会话正在使用或回收"], ["SESSION_NOT_FOUND", "会话已失效"]]) {
+    let reads = 0;
+    const ui = await boot(base(), {
+      apiGet: async ep => ep === "monitor/status" ? monitorPayload() : ep === "monitor/sessions"
+        ? sessionData("sample-" + ++reads) : base(),
+      apiPost: async () => { throw new Error("[AGY:" + code + "] 操作失败。"); },
+    });
+    await sessionButton(ui, "查看当前会话").onclick();
+    sessionButton(ui, "重建").onclick();
+    await ui.get("session-submit").onclick();
+    assert.equal(reads, 2);
+    assert.equal(ui.requests.length, 1);
+    assert.ok(sessionNodes(ui).some(n => n.textContent.includes(label)));
+    ui.api.dispose();
+  }
+});
+
+test("收起、切页、隐藏、重载和失权使旧确认及迟到 GET 失效", async () => {
+  for (const action of ["collapse", "tab", "hidden", "pagehide", "reload", "forbidden"]) {
+    let resolveOld, reads = 0, denied = false;
+    const ui = await boot(base(), {apiGet: async ep => {
+      if (ep === "monitor/status") {
+        if (denied) throw new Error("[AGY:FORBIDDEN] 管理员会话已失效。");
+        return monitorPayload();
+      }
+      if (ep !== "monitor/sessions") return base();
+      if (++reads === 1) return new Promise(resolve => { resolveOld = resolve; });
+      return sessionData("fresh");
+    }});
+    const toggle = sessionButton(ui, "查看当前会话");
+    const old = toggle.onclick();
+    toggle.onclick();
+    await toggle.onclick();
+    const staleButton = sessionButton(ui, "重建");
+    staleButton.onclick();
+    if (action === "collapse") toggle.onclick();
+    if (action === "tab") ui.get("tab-btn-models").onclick();
+    if (action === "hidden") { ui.doc.hidden = true; ui.handlers.visibilitychange(); }
+    if (action === "pagehide") ui.handlers.pagehide({persisted: true});
+    if (action === "reload") ui.api.render({...base(), csrf: "new-load"});
+    if (action === "forbidden") { denied = true; await ui.api.refreshMonitor(); }
+    assert.equal(ui.get("session-confirm").open, false, action);
+    staleButton.onclick();
+    await ui.get("session-submit").onclick();
+    resolveOld(sessionData("old"));
+    await old;
+    assert.equal(ui.requests.length, 0);
+    assert.ok(!sessionButton(ui, "重建"));
+    ui.api.dispose();
+  }
 });

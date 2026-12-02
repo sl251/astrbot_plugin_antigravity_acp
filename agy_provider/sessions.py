@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -258,6 +259,11 @@ class Session:
     finalization_signal: asyncio.Event | None = None
     timed_out_tool: TimedOutTool | None = None
     cli_identity: tuple | None = None
+    temporary: bool = False
+    closing_previous_client: bool = False
+    generation: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
+    last_turn: dict | None = None
+    settling_meter: TurnMeter | None = field(default=None, repr=False, compare=False)
 
     @property
     def expected(self) -> list[str]:
@@ -287,6 +293,8 @@ class Session:
         await _join_owned(asyncio.create_task(self._cleanup()))
 
     async def _cleanup(self) -> None:
+        self.settling_meter = None
+        self.last_turn = None
         try:
             try:
                 if self.broker:
@@ -320,6 +328,8 @@ BACKGROUND_RUNTIMES = set()
 class Runtime:
     def __init__(self, settings: Settings, root: Path, *, clock=time.monotonic):
         self.settings = settings
+        self.clock = clock
+        self.admin_secret = secrets.token_bytes(32)
         self.root = windows_long_path(root / ("runtime-" + uuid.uuid4().hex))
         self.sessions: dict[str, Session] = {}
         self.pool = asyncio.Condition()
@@ -480,7 +490,7 @@ class Runtime:
                         held += sum(victim is None for victim in self.reservations.values())
                         slot_ready = claimed and self.reservations[key] is None
                         if slot_ready or held < self.settings.max_sessions:
-                            session = self.sessions[key] = Session()
+                            session = self.sessions[key] = Session(used_at=self.clock())
                         elif not claimed:
                             if self.callers < self.settings.max_pending and self._claim_retiring_slot(key):
                                 self.reservation_owners[key] = owner
@@ -503,7 +513,7 @@ class Runtime:
         async with self.pool:
             self.active_leases -= 1
             session.busy = False
-            session.used_at = time.monotonic()
+            session.used_at = self.clock()
             cleanup = None
             if self.sessions.get(key) is session:
                 dead = session.client is not None and not session.client.alive
@@ -526,6 +536,8 @@ class Runtime:
         try:
             async with asyncio.timeout_at(deadline):
                 session = await self._reserve(key, deadline, temporary)
+                # 获得租约后、首次让出事件循环前标记，目录探测和匿名请求均不可管理。
+                session.temporary = temporary
         except TimeoutError:
             raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
         try:
@@ -554,7 +566,15 @@ class Runtime:
         *,
         allow_builtins: bool = False,
     ) -> dict:
+        # 先使旧句柄和本代结算失效，再等待旧 client 清理。
+        session.generation = secrets.token_hex(16)
+        session.settling_meter = None
+        session.last_turn = None
+        session.turn_counter = 0
+        session.model = ""
+        session.closing_previous_client = True
         await session.close_unlocked()
+        session.closing_previous_client = False
         info = await self.launch_info()
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
@@ -797,6 +817,7 @@ class Runtime:
                                   self.settings.tool_result_bytes)
             session.finalization_signal = None
             session.timed_out_tool = None
+            local_meter.bind_session(session)
             completed = False
             output_seen = False
             failure_exc: BaseException | None = None
@@ -872,15 +893,15 @@ class Runtime:
                         if context.structured
                         else request.system
                     )
-                    if allow_builtins:
-                        result = await self.open(
-                            session,
-                            system_for_home,
-                            snapshot,
-                            allow_builtins=True,
-                        )
-                    else:
-                        result = await self.open(session, system_for_home, snapshot)
+                    try:
+                        if allow_builtins:
+                            result = await self.open(
+                                session, system_for_home, snapshot, allow_builtins=True,
+                            )
+                        else:
+                            result = await self.open(session, system_for_home, snapshot)
+                    finally:
+                        local_meter.bind_session(session)
                     assert session.client
                     await select(session.client, result, model, effort)
                     session.system_hash = request.system_hash
@@ -1180,7 +1201,7 @@ class Runtime:
         while True:
             await asyncio.sleep(min(30, self.settings.idle_ttl))
             async with self.pool:
-                now = time.monotonic()
+                now = self.clock()
                 for key, (session, task) in list(self.retiring.items()):
                     if task.done():
                         self._retire(key, session)
@@ -1216,9 +1237,23 @@ class Runtime:
                     self._retire(key, session)
             for key, session in list(self.sessions.items()):
                 self._retire(key, session)
-            pending = [task for _, task in self.retiring.values()]
-        results = await asyncio.gather(*pending, return_exceptions=True)
-        for result in (*turn_results, *results):
+            pending = list(self.retiring.items())
+        results = await asyncio.gather(*(task for _, (_, task) in pending), return_exceptions=True)
+        # 关闭期间首次失败的退役清理（如手动重建任务在 sweeper 取消后才抛错）做一次有界重试。
+        retried = {}
+        async with self.pool:
+            for key, (session, task) in list(self.retiring.items()):
+                if task.done():
+                    retried[key] = self._retire(key, session)
+        retry_results = (
+            await asyncio.gather(*retried.values(), return_exceptions=True)
+            if retried else ()
+        )
+        remaining_errors = [
+            result for (key, _), result in zip(pending, results)
+            if isinstance(result, BaseException) and key not in retried
+        ]
+        for result in (*turn_results, *remaining_errors, *retry_results):
             if isinstance(result, BaseException):
                 raise result
         BACKGROUND_RUNTIMES.discard(self)

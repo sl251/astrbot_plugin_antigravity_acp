@@ -334,11 +334,11 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         own = list(self.context.registered_web_apis)
         other = (own[0][0], AsyncMock(), ["GET"], "another instance")
         self.context.registered_web_apis.append(other)
-        self.assertEqual(len(own), 14)
+        self.assertEqual(len(own), 15)
         self.assertEqual({row[0].rsplit("/", 1)[-1] for row in own}, {
             "status", "check", "login", "login-cancel", "login-code", "apply", "provider-impact",
             "provider-default", "provider-delete", "provider-toggle", "provider-update",
-            "provider-repair", "quota-refresh", "tool-policy"})
+            "provider-repair", "quota-refresh", "tool-policy", "session-rebuild"})
         await self.service.close()
         self.assertEqual(self.context.registered_web_apis, [other])
         self.assertEqual((await self.call("status"))["status_code"], 400)

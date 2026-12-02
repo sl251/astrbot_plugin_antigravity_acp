@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import importlib
+import json
 from importlib import metadata as importlib_metadata
 import os
 import platform
@@ -21,7 +22,8 @@ from .builtin_tools import supports_read, tool_policy
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
 from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
-from .web_errors import WEB_HEADERS, web_error
+from .web_errors import WEB_HEADERS, session_web_error, web_error
+from .session_admin import rebuild_session
 from .login import LoginFlow
 from .paths import plugin_data_root
 from .probe import probe
@@ -42,6 +44,26 @@ from .routing import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_antigravity_acp"
+
+
+def _rebuild_body(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise AgyError("CONFIG", "重建请求需要有效的 JSON 对象。") from None
+    if (not isinstance(data, dict) or data.keys() != {"csrf", "instance", "session_handle", "confirm"}
+            or data["confirm"] is not True or not isinstance(data["session_handle"], str)
+            or not 0 < len(data["session_handle"]) <= 256):
+        raise AgyError("CONFIG", "请明确确认单个会话的重建操作。")
+    return data
+
+
 HINTS = {
     "NOT_INSTALLED": "当前 AstrBot 运行环境的默认路径中未找到 CLI，不代表其他目录未安装。已有 CLI 时请在插件配置填写 command 绝对路径；Docker 使用容器内路径，保存并重载后重新检测。",
     "COMMAND_NOT_FOUND": "配置的 command 路径不存在或不是文件。请核对 AstrBot 的运行用户及容器内路径；显式配置不会自动回退到其他 CLI。修改后保存并重载插件。",
@@ -255,7 +277,7 @@ async def ensure_provider_source(manager, *, before_write=None):
         return source["id"]
 
 
-async def _request_data(request):
+async def _request_raw(request):
     limit = 16 * 1024
     headers = getattr(request, "headers", {})
     length = headers.get("content-length", headers.get("Content-Length"))
@@ -270,14 +292,22 @@ async def _request_data(request):
             if len(raw) + len(chunk) > limit:
                 raise AgyError("CONFIG", "请求过长。")
             raw.extend(chunk)
-    else:
-        raw = await request.body()
-        if len(raw) > limit:
-            raise AgyError("CONFIG", "请求过长。")
+        return bytes(raw)
+    raw = await request.body()
+    if len(raw) > limit:
+        raise AgyError("CONFIG", "请求过长。")
+    return raw
+
+
+def _parse_json_data(raw):
     try:
         return json.loads(raw)
     except (ValueError, RecursionError):
         raise AgyError("CONFIG", "请求必须是有效 JSON。") from None
+
+
+async def _request_data(request):
+    return _parse_json_data(await _request_raw(request))
 
 
 class Onboarding:
@@ -810,7 +840,7 @@ class Onboarding:
         if callable(getattr(manager, "register_provider_change_hook", None)):
             manager.register_provider_change_hook(self.override_hook)
         for action in (
-            "status", "check", "login", "login-code", "login-cancel", "apply",
+            "status", "check", "login", "login-code", "login-cancel", "apply", "session-rebuild",
             "provider-impact", "provider-default", "provider-delete",
             "provider-toggle", "provider-update", "provider-repair", "tool-policy", "quota-refresh",
         ):
@@ -835,7 +865,8 @@ class Onboarding:
             if action != "status":
                 if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
                     raise AgyError("CONFIG", "此操作需要 JSON 请求。")
-                data = await _request_data(request)
+                raw = await _request_raw(request)
+                data = _rebuild_body(raw) if action == "session-rebuild" else _parse_json_data(raw)
                 if (
                     not isinstance(data, dict)
                     or not isinstance(data.get("csrf"), str)
@@ -843,6 +874,9 @@ class Onboarding:
                     or not secrets.compare_digest(data["csrf"], self.csrf)
                 ):
                     return web_error("CSRF_EXPIRED", "页面已过期，请刷新后重试。", 403)
+                if action == "session-rebuild":
+                    result = await rebuild_session(self, data["instance"], data["session_handle"])
+                    return json_response(result, headers=WEB_HEADERS)
                 model = data.get("model", "")
                 if not isinstance(model, str) or len(model) > 1024:
                     raise AgyError("CONFIG", "模型 ID 无效。")
@@ -945,6 +979,8 @@ class Onboarding:
                     )
             return json_response(self.snapshot(self._login_owner(request)), headers=WEB_HEADERS)
         except AgyError as exc:
+            if action == "session-rebuild":
+                return session_web_error(exc)
             status_code = 400
             if exc.code == "BUSY":
                 status_code = 409

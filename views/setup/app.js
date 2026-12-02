@@ -10,6 +10,7 @@ import {mountToolPolicy} from "./modules/tool-policy.js";
 import {mountQuota} from "./modules/quota.js";
 import {mountDailyUsage} from "./modules/daily-usage.js";
 import {mountMonitor} from "./modules/monitor.js";
+import {mountSessions} from "./modules/sessions.js";
 import {mountTurnHistory} from "./modules/turn-history.js";
 
 export async function mountSetupPage({
@@ -28,8 +29,9 @@ export async function mountSetupPage({
   const policy = mountToolPolicy({Option, dom, store, api, recover, toast});
   const quota = mountQuota({dom, store, api, setTimeout, clearTimeout, recover});
   const daily = mountDailyUsage({Option, dom, store, api, recover});
+  const sessions = mountSessions({dom, store, api, recover});
   const monitor = mountMonitor({
-    dom, store, api, setTimeout, clearTimeout, action, switchTab, recover,
+    dom, store, api, setTimeout, clearTimeout, action, switchTab, recover, sessions,
     onSnapshot: ({refreshHistory}) => {
       history.renderTurnHistory();
       if (refreshHistory) history.loadTurnHistory();
@@ -61,12 +63,14 @@ export async function mountSetupPage({
   }
 
   function closeDialogs() {
+    sessions.closeSessionConfirm();
     providers.closeImpactModal(false);
     providers.closeFormModal(false);
     environment.closeCommandsModal(false);
   }
 
   function stopMonitor() {
+    sessions.closeSessions();
     monitor.invalidate();
     history.invalidateHistory();
     quota.invalidateQuota();
@@ -124,6 +128,7 @@ export async function mountSetupPage({
     const loginChanged = Boolean(login.busy) && (!oldLogin?.busy
       || login.owned !== oldLogin.owned || login.owner !== oldLogin.owner || login.ticket !== oldLogin.ticket);
     if (rotated) {
+      sessions.closeSessions();
       environment.clearAuthorization();
       clearFeedback();
       diagnostics.clear();
@@ -214,6 +219,9 @@ export async function mountSetupPage({
       showError("", "poll");
     } catch (error) {
       if (!current()) return;
+      if (isAuthDeniedError(error) || ["CLOSED", "CSRF_EXPIRED"].includes(parseBridgeError(error).code)) {
+        sessions.closeSessions();
+      }
       if (isAuthDeniedError(error)) {
         store.clearLogin();
         environment.clearAuthorization();
