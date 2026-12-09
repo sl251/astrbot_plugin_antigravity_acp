@@ -246,7 +246,10 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 running.close.assert_not_awaited()
 
     async def test_eviction_keeps_slot_without_blocking_an_unrelated_lease(self):
-        runtime = Runtime(Settings(max_sessions=2, max_concurrent=2), self.root)
+        settings = Settings.from_dict(
+            {"max_sessions": 2, "max_concurrent": 2, "idle_ttl": 86400}
+        )
+        runtime = Runtime(settings, self.root, clock=lambda: 60)
         started, finish = asyncio.Event(), asyncio.Event()
         self.addAsyncCleanup(runtime.close)
         self.addCleanup(finish.set)
@@ -256,7 +259,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             await finish.wait()
 
         victim = Session(client=SimpleNamespace(alive=True, close=AsyncMock(side_effect=slow_close)), used_at=0)
-        survivor = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        survivor = Session(client=SimpleNamespace(alive=True, close=AsyncMock()), used_at=30)
         runtime.sessions.update(old=victim, live=survivor)
 
         async def acquire(key, deadline=None):
@@ -283,6 +286,40 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.callers, 0)
         self.assertFalse(runtime.retiring)
         self.assertFalse(runtime.reservations)
+
+    async def test_sweeper_reaps_idle_session_only_at_extended_ttl(self):
+        settings = Settings.from_dict({"idle_ttl": 86400})
+        now = 0
+        runtime = Runtime(settings, self.root, clock=lambda: now)
+        self.addAsyncCleanup(runtime.close)
+        home = self.root / "idle-home"
+        home.mkdir()
+        close_idle = AsyncMock()
+        runtime.sessions["idle"] = Session(
+            home=home, used_at=0, client=SimpleNamespace(alive=True, close=close_idle),
+        )
+        runtime.sessions["busy"] = Session(used_at=0, busy=True)
+        runtime.sessions["recent"] = Session(used_at=1)
+
+        async def advance(delay):
+            nonlocal now
+            self.assertEqual(delay, 30)
+            if now == 0:
+                now = 86399
+            elif now == 86399:
+                self.assertIn("idle", runtime.sessions)
+                now = 86400
+            else:
+                raise asyncio.CancelledError
+
+        with patch("agy_provider.sessions.asyncio.sleep", side_effect=advance):
+            with self.assertRaises(asyncio.CancelledError):
+                await runtime._sweep()
+        self.assertEqual(set(runtime.sessions), {"busy", "recent"})
+        await runtime.retiring["idle"][1]
+        close_idle.assert_awaited_once()
+        self.assertFalse(home.exists())
+        self.assertFalse(runtime.retiring)
 
     async def test_pool_lock_and_capacity_waits_honor_deadline(self):
         runtime = Runtime(Settings(max_concurrent=1, max_sessions=1), self.root)

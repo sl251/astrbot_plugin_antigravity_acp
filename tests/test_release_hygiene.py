@@ -251,7 +251,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertNotIn("RealPass987", joined)
             self.assertNotIn(tok_google, joined)
 
-    def test_binary_search_replay_and_prompt_blocks_match_linear_behavior(self):
+    def test_history_replay_matches_linear_reference(self):
         messages = []
         for i in range(12):
             messages.append({"role": "user", "content": f"问题 {i}：" + ("内容" * 20)})
@@ -289,7 +289,7 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertIn('"status": "historical"', blocks_900[0]["text"])
             self.assertNotIn("Conversation attachment", blocks_900[0]["text"])
 
-        with self.subTest(budget=1000, scenario="current_turn_image_under_binary_trim"):
+        with self.subTest(budget=1000, scenario="current_turn_image_under_trim"):
             cur_img = {"type": "image", "mimeType": "image/png", "data": "WFla" * 30}
             mm_cur_messages = mm_messages[:-1] + [
                 {"role": "user", "content": [{"type": "text", "text": "当前追问"}, cur_img]}

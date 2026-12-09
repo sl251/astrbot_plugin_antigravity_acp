@@ -2,6 +2,18 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.13.3（2026-12-09）
+
+### 中文
+
+- 空闲会话回收时间上限提高到 86400 秒（24 小时），历史重放字节预算上限提高到 2097152 字节（2 MiB）。默认值仍为 600 秒和 160000 字节。
+- 大历史重放按完整的最近轮次裁剪，减少组装时的重复序列化。感谢 @lq-259 在 #96 提出的优化建议。
+
+### English
+
+- Raised the idle session eviction limit to 86400 seconds (24 hours) and the history replay budget limit to 2097152 bytes (2 MiB). The defaults remain 600 seconds and 160000 bytes.
+- Large replays retain complete recent turns and spend less time re-serializing history. Thanks to @lq-259 for the suggestion in #96.
+
 ## 0.13.2（2026-12-09）
 
 ### 中文

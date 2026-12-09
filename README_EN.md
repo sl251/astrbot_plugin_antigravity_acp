@@ -39,6 +39,15 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 
 With tools enabled, list host tool names in `eager_mcp_tools` to load their full parameter definitions up front, or use `*` for all tools. Reload the plugin to apply the change. An empty list uses the CLI default. Selective loading was verified with AGY CLI 1.5.26.
 
+To keep idle sessions longer or replay more history when rebuilding a session, adjust these options in AstrBot's Antigravity ACP plugin configuration, then save and reload the plugin.
+
+| Setting | Range | Default |
+| :--- | :--- | :--- |
+| Idle session eviction time (`idle_ttl`) | 30–86400 seconds (up to 24 hours) | 600 seconds |
+| History replay byte budget (`history_bytes`) | 4096–2097152 bytes (up to 2 MiB) | 160000 bytes |
+
+A full session pool can still evict older sessions early. On rebuild, replay prioritizes recent complete turns, and the byte budget includes the current text and the history wrapper. Larger replays can take longer and increase model input. The available context depends on the CLI and selected model.
+
 > An environment allowlist passes user and runtime paths, proxy settings, and CA paths to the official CLI. Login, ACP, and quota checks also receive platform authentication context. The CLI receives the complete URL for authenticated proxies. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
 
 ## Administrator commands

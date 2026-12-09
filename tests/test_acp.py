@@ -13,6 +13,7 @@ from tests.fixture_env import fake_cli_controls
 
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
+from agy_provider.messages import prompt_blocks
 from agy_provider.models import catalog_names, select, split_model_effort
 from agy_provider.probe import probe
 from agy_provider.process import LaunchInfo, discover
@@ -246,6 +247,37 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         proc = client.proc
         await client.close()
         self.assertIsNotNone(proc.returncode)
+
+    async def test_large_replay_fits_budget_and_crosses_stdio_intact(self):
+        settings = Settings.from_dict({"history_bytes": 2097152, "auth_bridge": False})
+        history = [
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "obsolete " * 130000},
+            {"role": "user", "content": "recent question"},
+            {"role": "assistant", "content": '最新<内容/> "quoted"\n' * 47000},
+        ]
+        current = {"role": "user", "content": "current question"}
+        blocks, omitted = prompt_blocks([*history, current], settings.history_bytes)
+        self.assertEqual(omitted, 2)
+        packed = blocks[0]["text"]
+        self.assertGreater(len(packed.encode()), 1048576)
+        self.assertLessEqual(len(packed.encode()), settings.history_bytes)
+        self.assertTrue(packed.endswith("\n\ncurrent question"))
+        body = packed.split("\n</astrbot_history>\n", 1)[0].split("\n", 1)[1]
+        self.assertEqual(json.loads(body), {"omitted_messages": 2, "messages": history[2:]})
+
+        client = AcpClient(settings)
+        self.addAsyncCleanup(client.close)
+        log = self.root / "cli.jsonl"
+        with fake_cli_controls(), patch.dict(os.environ, {"AGY_TEST_LOG": str(log)}):
+            await client.start([sys.executable, str(FIXTURE), "generate"], self.root)
+            await client.new_session(self.root)
+            events = [event async for event in client.generate(blocks)]
+        self.assertEqual([event.kind for event in events], ["thought", "text", "done"])
+        prompts = [row for line in log.read_text(encoding="utf-8").splitlines()
+                   if (row := json.loads(line))["event"] == "prompt"]
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(prompts[0]["texts"] == [packed])
 
     async def test_available_commands_before_session_reply_and_idle_refresh(self):
         client = AcpClient(Settings(auth_bridge=False, startup_timeout=5))

@@ -295,7 +295,7 @@ class MainInitializeTests(unittest.IsolatedAsyncioTestCase):
             {
                 "setup_auto_check": False,
                 "tool_max_calls": 129,
-                "idle_ttl": 6000,
+                "idle_ttl": 86401,
             },
             save_error=OSError("disk full"),
         )

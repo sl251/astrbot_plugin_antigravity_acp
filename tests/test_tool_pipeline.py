@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import aclosing
 from dataclasses import replace
@@ -440,6 +441,19 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         prompts = self.prompts(log)
         self.assertEqual(len(prompts), 1)
         self.assertIn("completed tool result", "".join(prompts[0]["texts"]))
+
+    async def test_extended_idle_ttl_does_not_extend_late_tool_result_window(self):
+        runner, provider, fallback, launches, _, key = await self.timed_out_runner(
+            idle_ttl=86400,
+        )
+        session = provider.runtime.sessions[key]
+        now = time.monotonic()
+        self.assertLessEqual(session.timed_out_tool.expires_at, now + 3600)
+        self.assertGreater(session.timed_out_tool.expires_at, now)
+        session.timed_out_tool.expires_at = now
+        self.assertTrue(session.client.alive)
+        await self.assert_late_result_rejected(runner, fallback)
+        self.assertEqual(launches.call_count, 1)
 
     async def test_late_tool_result_rejects_foreign_run_and_rewritten_history(self):
         runner, _, fallback, launches, _, _ = await self.timed_out_runner()

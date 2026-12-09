@@ -43,6 +43,7 @@ from .tools import ToolBroker, ToolSnapshot, result_text_bytes
 from .transport import AcpClient, Event, image_capability
 
 _UNSET = object()
+_MAX_LATE_TOOL_RESULT_AGE = 3600
 
 _UPSTREAM_CAPACITY_NOTICE_RE = re.compile(
     r"^⚠\ufe0f?\s+API error \(attempt \d+\): UNAVAILABLE \(code 503\): "
@@ -1146,7 +1147,8 @@ class Runtime:
                             text = "".join(text_parts)[len(request.consumed_text):]
                             session.timed_out_tool = TimedOutTool(
                                 host_signal,
-                                time.monotonic() + self.settings.idle_ttl,
+                                time.monotonic()
+                                + min(self.settings.idle_ttl, _MAX_LATE_TOOL_RESULT_AGE),
                                 request.hashes + [digest(last_tool.assistant_message(text))],
                                 request.source_revision,
                                 request.transient_hash,

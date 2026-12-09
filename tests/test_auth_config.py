@@ -227,6 +227,31 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(AgyError):
                     Settings.from_dict({**base, key: bad})
 
+    def test_session_limits_keep_defaults_and_old_config(self):
+        for key, low, old_max, high, default in (
+            ("idle_ttl", 30, 3600, 86400, 600),
+            ("history_bytes", 4096, 160000, 2097152, 160000),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(getattr(Settings.from_dict({}), key), default)
+                for valid in (low, old_max, high, str(high)):
+                    repairs = []
+                    parsed = Settings.from_dict(
+                        {key: valid}, on_repair=lambda k, v: repairs.append((k, v)),
+                    )
+                    self.assertEqual(getattr(parsed, key), int(valid))
+                    self.assertEqual(repairs, [])
+                for invalid in (low - 1, high + 1, "bad", 600.0, True, None):
+                    with self.assertRaises(AgyError) as caught:
+                        Settings.from_dict({key: invalid})
+                    self.assertEqual(caught.exception.code, "CONFIG")
+                    repairs = []
+                    repaired = Settings.from_dict(
+                        {key: invalid}, on_repair=lambda k, v: repairs.append((k, v)),
+                    )
+                    self.assertEqual(getattr(repaired, key), default)
+                    self.assertEqual(repairs, [(key, default)])
+
     def test_from_dict_strict_rejects_invalid_and_out_of_range_values(self):
         invalid_cases = (
             {"tool_max_calls": "abc"},
@@ -237,7 +262,7 @@ class ConfigTests(unittest.TestCase):
             {"tool_max_calls": False},
             {"tool_max_calls": None},
             {"tool_max_calls": 129},
-            {"idle_ttl": 6000},
+            {"idle_ttl": 86401},
             {"max_concurrent": 99},
             {"max_concurrent": 4, "max_sessions": 2},
         )
@@ -263,7 +288,7 @@ class ConfigTests(unittest.TestCase):
         settings = Settings.from_dict(
             {
                 "tool_max_calls": 129,
-                "idle_ttl": 6000,
+                "idle_ttl": 86401,
                 "max_concurrent": 99,
             },
             on_repair=lambda k, v: repairs.append((k, v)),

@@ -21,6 +21,7 @@ from agy_provider.messages import (
     PromptContext,
     _slash_command_pattern,
     neutralize_slash_commands,
+    normalize,
     prompt_blocks,
     render_transient_block,
     replay,
@@ -103,6 +104,43 @@ class SlashCommandTests(unittest.TestCase):
                 with self.assertRaises(AgyError) as caught:
                     prompt_blocks(messages, minimum - 1)
                 self.assertEqual(caught.exception.code, "INPUT_LIMIT")
+
+    def test_large_budget_trims_complete_tool_turns_after_escaping(self):
+        settings = Settings.from_dict({"history_bytes": 2097152})
+        history = []
+        for ident in ("old", "recent"):
+            history.extend([
+                {"role": "user", "content": f"{ident} question"},
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": ident, "type": "function",
+                    "function": {"name": "example", "arguments": '{"path":"dir/file"}'},
+                }]},
+                {"role": "tool", "tool_call_id": ident, "content": '结果 /<>"\n' * 45000},
+                {"role": "assistant", "content": f"{ident} answer"},
+            ])
+        request = normalize(history, "current", "", [], settings.history_bytes, tools=True)
+        blocks, omitted = prompt_blocks(request.messages, settings.history_bytes)
+        self.assertEqual(omitted, 4)
+        text = blocks[0]["text"]
+        exact = len(text.encode())
+        self.assertGreater(exact, 1048576)
+        self.assertLessEqual(exact, settings.history_bytes)
+        self.assertTrue(text.endswith("\n\ncurrent"))
+        self._assert_quoted_json(text, "astrbot_history", {
+            "omitted_messages": 4, "messages": request.messages[4:-1],
+        })
+        self.assertEqual(prompt_blocks(request.messages, exact), (blocks, 4))
+        self.assertEqual(prompt_blocks(request.messages, exact - 1)[1], 8)
+        with self.assertRaises(AgyError) as caught:
+            prompt_blocks(request.messages, 1048576, protected_tool=6)
+        self.assertEqual(caught.exception.code, "INPUT_LIMIT")
+
+    def test_larger_history_budget_preserves_system_prompt_ceiling(self):
+        settings = Settings.from_dict({"history_bytes": 2097152})
+        normalize([], "current", "s" * 160000, [], settings.history_bytes)
+        with self.assertRaises(AgyError) as caught:
+            normalize([], "current", "s" * 160001, [], settings.history_bytes)
+        self.assertEqual(caught.exception.code, "INPUT_LIMIT")
 
     def test_registered_commands_are_neutralized_at_text_boundaries(self):
         value = "/learn 解释 /plan\n/compact 请问/LEARN怎么用 （/Grill-Me），`/debug`！"
