@@ -79,7 +79,7 @@ class Settings:
             "max_sessions": (1, 16),
             "max_pending": (1, 128),
             "idle_ttl": (30, 86400),
-            "history_bytes": (4096, 2097152),
+            "history_bytes": (4096, 180224),
             "max_output_bytes": (4096, 8388608),
             "empty_dedupe_ttl": (0, 300),
             "quota_cooldown": (0, 300),

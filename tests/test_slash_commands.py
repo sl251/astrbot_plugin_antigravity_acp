@@ -106,7 +106,7 @@ class SlashCommandTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "INPUT_LIMIT")
 
     def test_large_budget_trims_complete_tool_turns_after_escaping(self):
-        settings = Settings.from_dict({"history_bytes": 2097152})
+        settings = Settings.from_dict({"history_bytes": 180224})
         history = []
         for ident in ("old", "recent"):
             history.extend([
@@ -115,7 +115,7 @@ class SlashCommandTests(unittest.TestCase):
                     "id": ident, "type": "function",
                     "function": {"name": "example", "arguments": '{"path":"dir/file"}'},
                 }]},
-                {"role": "tool", "tool_call_id": ident, "content": '结果 /<>"\n' * 45000},
+                {"role": "tool", "tool_call_id": ident, "content": '结果 /<>"\n' * (settings.history_bytes // 34)},
                 {"role": "assistant", "content": f"{ident} answer"},
             ])
         request = normalize(history, "current", "", [], settings.history_bytes, tools=True)
@@ -123,7 +123,7 @@ class SlashCommandTests(unittest.TestCase):
         self.assertEqual(omitted, 4)
         text = blocks[0]["text"]
         exact = len(text.encode())
-        self.assertGreater(exact, 1048576)
+        self.assertGreater(exact, settings.history_bytes * 3 // 4)
         self.assertLessEqual(exact, settings.history_bytes)
         self.assertTrue(text.endswith("\n\ncurrent"))
         self._assert_quoted_json(text, "astrbot_history", {
@@ -132,11 +132,11 @@ class SlashCommandTests(unittest.TestCase):
         self.assertEqual(prompt_blocks(request.messages, exact), (blocks, 4))
         self.assertEqual(prompt_blocks(request.messages, exact - 1)[1], 8)
         with self.assertRaises(AgyError) as caught:
-            prompt_blocks(request.messages, 1048576, protected_tool=6)
+            prompt_blocks(request.messages, settings.history_bytes * 3 // 4, protected_tool=6)
         self.assertEqual(caught.exception.code, "INPUT_LIMIT")
 
     def test_larger_history_budget_preserves_system_prompt_ceiling(self):
-        settings = Settings.from_dict({"history_bytes": 2097152})
+        settings = Settings.from_dict({"history_bytes": 180224})
         normalize([], "current", "s" * 160000, [], settings.history_bytes)
         with self.assertRaises(AgyError) as caught:
             normalize([], "current", "s" * 160001, [], settings.history_bytes)

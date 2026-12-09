@@ -71,7 +71,7 @@
     },
     "history_bytes": {
       "description": "History replay byte budget",
-      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–2097152. Invalid values revert to the default and log a warning."
+      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–180224. Invalid values revert to the default and log a warning."
     },
     "max_output_bytes": {
       "description": "Combined response and thinking byte limit per turn",

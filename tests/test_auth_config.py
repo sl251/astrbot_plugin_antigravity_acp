@@ -230,7 +230,7 @@ class ConfigTests(unittest.TestCase):
     def test_session_limits_keep_defaults_and_old_config(self):
         for key, low, old_max, high, default in (
             ("idle_ttl", 30, 3600, 86400, 600),
-            ("history_bytes", 4096, 160000, 2097152, 160000),
+            ("history_bytes", 4096, 160000, 180224, 160000),
         ):
             with self.subTest(key=key):
                 self.assertEqual(getattr(Settings.from_dict({}), key), default)

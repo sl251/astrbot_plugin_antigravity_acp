@@ -249,18 +249,18 @@ class AcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(proc.returncode)
 
     async def test_large_replay_fits_budget_and_crosses_stdio_intact(self):
-        settings = Settings.from_dict({"history_bytes": 2097152, "auth_bridge": False})
+        settings = Settings.from_dict({"history_bytes": 180224, "auth_bridge": False})
         history = [
             {"role": "user", "content": "old question"},
-            {"role": "assistant", "content": "obsolete " * 130000},
+            {"role": "assistant", "content": "obsolete " * (settings.history_bytes // 6)},
             {"role": "user", "content": "recent question"},
-            {"role": "assistant", "content": '最新<内容/> "quoted"\n' * 47000},
+            {"role": "assistant", "content": '最新<内容/> "quoted"\n' * (settings.history_bytes // 48)},
         ]
         current = {"role": "user", "content": "current question"}
         blocks, omitted = prompt_blocks([*history, current], settings.history_bytes)
         self.assertEqual(omitted, 2)
         packed = blocks[0]["text"]
-        self.assertGreater(len(packed.encode()), 1048576)
+        self.assertGreater(len(packed.encode()), settings.history_bytes * 3 // 4)
         self.assertLessEqual(len(packed.encode()), settings.history_bytes)
         self.assertTrue(packed.endswith("\n\ncurrent question"))
         body = packed.split("\n</astrbot_history>\n", 1)[0].split("\n", 1)[1]
