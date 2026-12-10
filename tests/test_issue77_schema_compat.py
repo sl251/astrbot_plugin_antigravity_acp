@@ -719,6 +719,18 @@ class Issue77SchemaCompatTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SECRET_DEFAULT_VAL", summary)
         self.assertNotIn("SECRET_REGEX", summary)
 
+    def test_skip_diagnostics_distinguish_literal_placeholder_from_blank_name(self):
+        tools = [
+            SimpleNamespace(name=name, description="", parameters={"type": "string"})
+            for name in ("<empty>", " \t", "")
+        ]
+        snapshot = ToolSnapshot(SimpleNamespace(tools=tools))
+
+        self.assertEqual(
+            [item["tool"] for item in snapshot.skipped_details],
+            ["<empty>", "<blank#1>", "<invalid#2>"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

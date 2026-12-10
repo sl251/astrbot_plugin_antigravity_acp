@@ -201,7 +201,7 @@ _SCHEMA_SUBSCHEMA_KEYWORDS = (
 )
 
 
-def _safe_diag_token(value: object, *, limit: int = 48) -> str:
+def _safe_diag_token(value: object, *, limit: int = 48, empty_label: str = "<empty>") -> str:
     """清理控制字符与换行并截断长度，仅用于本地结构化诊断定位。"""
     if not isinstance(value, str):
         return "<non-str>"
@@ -210,7 +210,7 @@ def _safe_diag_token(value: object, *, limit: int = 48) -> str:
         for ch in value
     ).strip()
     if not cleaned:
-        return "<empty>"
+        return empty_label
     return cleaned[:limit] + ("..." if len(cleaned) > limit else "")
 
 

@@ -53,10 +53,7 @@ def _safe_diag_name(name: object, index: int) -> str:
     """生成工具跳过诊断使用的脱敏名称。"""
     if not isinstance(name, str) or not name:
         return f"<invalid#{index}>"
-    cleaned = _safe_diag_token(name, limit=96)
-    if cleaned == "<empty>":
-        return f"<blank#{index}>"
-    return cleaned
+    return _safe_diag_token(name, limit=96, empty_label=f"<blank#{index}>")
 
 
 class ToolSnapshot:
