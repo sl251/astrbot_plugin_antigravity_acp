@@ -16,11 +16,12 @@ flowchart LR
   K <-->|宿主审批与执行| H
 ```
 
-[main.py](../main.py) 注入配置、注册指令与视图，初始化诊断并恢复 Provider，停用时关闭相应服务。[provider.py](../agy_provider/provider.py) 选择模型、档位和工具模式，接收宿主请求并向 runner 交付流式事件。[process.py](../agy_provider/process.py) 发现、探测和启动官方 CLI，[transport.py](../agy_provider/transport.py) 管理 JSON-RPC、事件、权限和取消。
+[main.py](../main.py) 注入配置、注册指令与视图，初始化诊断并恢复 Provider，停用时关闭相应服务。[host_turn.py](../agy_provider/host_turn.py) 标准化宿主请求、校验模型与工具模式，通过 `PreparedHostTurn` 传递请求、计量器和入口截止时间，并管理取消包装。[provider.py](../agy_provider/provider.py) 取得入口后选择事件源，保留全部 `LLMResponse` 构造、交付及防重放保护。[process.py](../agy_provider/process.py) 发现、探测和启动官方 CLI，[transport.py](../agy_provider/transport.py) 管理 JSON-RPC、事件、权限和取消。
 
 ## 会话、历史与防重放
 
-- [sessions.py](../agy_provider/sessions.py) 用 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
+- [sessions.py](../agy_provider/sessions.py) 管理会话池、租约、CLI 启动、模型目录和回收。宿主入口按 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。
+- [turn_runner.py](../agy_provider/turn_runner.py) 用 `TurnExecutionState` 集中保存单轮执行状态，分阶段完成恢复校验、EMPTY 去重、提示词准备、终态提交和退出结算。`Runtime.stream()` 每轮从原模块绑定 `TurnHooks`，并在关闭内层生成器后释放租约。会话复用策略仍由 [session_policy.py](../agy_provider/session_policy.py) 提供：`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
 - [messages.py](../agy_provider/messages.py) 将当前输入与有界历史分开。确认的 `_no_save` 临时文本照常发送，只从预期回放排除。宿主序列化丢标记时，仅在原始附加内容全为文本且位置、顺序和内容吻合时恢复。默认 `strict`，`structured` 只接受验证过的 `agy_context_parts`。模型、档位、稳定 system、工具指纹或历史变化均可能重建。历史图片统一以规范哈希参与会话复用。重建时，`keep_recent_image_turns`（默认 2，范围 0–8）限定最近的历史用户消息，包含纯文本消息，不计入宿主工具图片附注。可读取的本地或内嵌图片经完整校验后进入独立的历史图片数量、字节和总超时预算。历史 URL 只检查语法，其他未能加载的图片以哈希占位。重放先保留预算内最近的完整文本轮次，再用剩余预算附加图片及标注。当前用户轮图片及工具续轮附图仍须通过完整媒体校验。
 - [context_usage.py](../agy_provider/context_usage.py) 用同一窗口的有效 `used/size` 判断疑似压缩，配置阈值命中后在本轮及工具回填完成后退休。上下文占用与计费 usage 各有独立来源。
 - Provider 在可见正文、内置工具已记为使用、工具交接或工具结果续轮后失败时标记 `no_retry` 和 `no_fallback`。[host_compat.py](../agy_provider/host_compat.py) 包装受支持的 runner，阻止后续 fallback Provider 被调用。仅思考/进度且未交接、未执行工具的失败可保留宿主显式 fallback 资格。
@@ -41,9 +42,9 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 ## MCP 的两层权限与两份 schema
 
 - `ToolBroker.observe()` 接受直调 `mcp_astrbot_<wire_name>`，以及 `ServerName="astrbot"`、`ToolName` 命中宿主工具映射的 `call_mcp_tool`。包装调用只接受这两个字段和可选的 `Arguments`，其值可为对象或 `null`。同时提供的 `args` 和 `rawInput` 必须一致，后续携带的参数和调用形式也须与已观察记录一致。
-- `AcpClient._permission_option()` 对活跃 prompt 内仍在当前工具清单中、已观察且名称、ID、状态与参数匹配的调用，只选择唯一有效的 `allow_once`，并在回包前登记。终态关闭授权窗口，同轮移除的工具失去授权资格。`ToolBroker.dispatch()` 再校验会话、当前工具清单、预算和原始 schema。CLI 若将 `Arguments: null` 转成 `tools/call` 的 `arguments: null`，此时按空对象校验，必填参数仍受原始 schema 约束。`ToolTurn` 交宿主审批执行并审计回填。
+- `AcpClient._permission_option()` 先验证传输与当前活跃会话门禁，再委托 `ToolBroker.authorize_permission()` 核验工具账本、状态、参数和读取预算，最后仅选择唯一有效的 `allow_once` 并在回包前通过 `ToolBroker.record_permission_grant()` 登记。终态关闭授权窗口，同轮移除的工具失去授权资格。`ToolBroker.dispatch()` 再校验会话、当前工具清单、预算和原始 schema。CLI 若将 `Arguments: null` 转成 `tools/call` 的 `arguments: null`，此时按空对象校验，必填参数仍受原始 schema 约束。`ToolTurn` 交宿主审批执行并审计回填。
 - `eager_mcp_tools` 仅在 `tools/list` 的命中项上附加 `_meta["antigravity/alwaysLoad"]=true`。工具定义、快照指纹和审批按原契约处理，返回的清单以当前快照为准。配置写法见[工具策略](api.md#工具策略)，真实 CLI 行为见[实测记录](testing.md#v0130-宿主工具与额度回归)。
-- [tools.py](../agy_provider/tools.py) 将 `ToolSnapshot.to_host_schema` 与 `tools[].inputSchema` 分开复制，两份皆参与指纹。模型 wire 可为缺失或元组化的 array `items` 补 string（含组合、条件和联合分支）；桥执行使用原始 schema，保留原本合法数组与约束，显式 string 仍约束元素。`pattern` 与 `patternProperties` 由 [schema_regex.py](../agy_provider/schema_regex.py) 编译为受编译与步数预算保护的无回溯 ECMA-262 NFA/懒加载 DFA，超长或高风险特性（反向引用、后行断言、非行首锚定前瞻、超预算量词）在预检拒绝；`format` 由 [schema_formats.py](../agy_provider/schema_formats.py) 按方言区分语义（Draft-04/06/07 或开启 `format-assertion` 时校验已知标准格式，Draft 2019-09/2020-12 默认及未声明方言作标注放行，未知格式始终放行）。未支持结构（如 `$ref`）跳过该工具，`ToolSnapshot.skipped` 与公开报告保持脱敏，仅本地日志输出受控的工具名与结构原因。
+- [tool_schema.py](../agy_provider/tool_schema.py) 承载 JSON 与 JSON Schema 校验及 Gemini `array.items` 适配，[tool_snapshot.py](../agy_provider/tool_snapshot.py) 承载 `ToolSnapshot` 目录快照与结果文本字节预算；[tools.py](../agy_provider/tools.py) 聚焦 `PendingCall` 与 `ToolBroker` 并发调度，并保留兼容重导出。`ToolSnapshot.to_host_schema` 与 `tools[].inputSchema` 分开复制，两份皆参与指纹。模型 wire 可为缺失或元组化的 array `items` 补 string（含组合、条件和联合分支）；桥执行使用原始 schema，保留原本合法数组与约束，显式 string 仍约束元素。`pattern` 与 `patternProperties` 由 [schema_regex.py](../agy_provider/schema_regex.py) 编译为受编译与步数预算保护的无回溯 ECMA-262 NFA/懒加载 DFA，超长或高风险特性（反向引用、后行断言、非行首锚定前瞻、超预算量词）在预检拒绝；`format` 由 [schema_formats.py](../agy_provider/schema_formats.py) 按方言区分语义（Draft-04/06/07 或开启 `format-assertion` 时校验已知标准格式，Draft 2019-09/2020-12 默认及未声明方言作标注放行，未知格式始终放行）。未支持结构（如 `$ref`）跳过该工具，`ToolSnapshot.skipped` 与公开报告保持脱敏，仅本地日志输出受控的工具名与结构原因。
 - [builtin_tools.py](../agy_provider/builtin_tools.py) 的 `BUILTIN_SPECS` 是原生工具注册表。`provider.py`、`sessions.py` 和 `process.py` 让纯聊天与受控原生工具统一使用默认 agent + `workspace/AGENTS.md`（避免 `--agent` 自定义智能体在 CLI ≥ 1.5.17 下触发 4 倍额度消耗）；`chat` 或 `tool_choice=none` 不挂载工具桥（`mcpServers: []`，无 relay 子进程），由无工具护栏、严格权限拒绝与 `tool_broker is None` 的即时中止保护（未登记内置工具同样标记 `no_retry` / `no_fallback`）。因默认 agent 会向模型声明原生工具，对 `search_web` 等免事前审批的内置工具同样受限于护栏与事后中止（发现时联网请求可能已发出），不再具备旧版 `tools: []` 声明级隔离。具体版本、许可与共享预算只在[工具策略](api.md#工具策略)维护。
 - CLI 落盘的 MCP 图片仍受原生文件读取策略限制。MCP 返图不授予内置 `read_file` 权限，也不触发落盘目录扫描。
 
@@ -57,6 +58,15 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 - [auth.py](../agy_provider/auth.py) 只核验认证源元数据并链接单文件。源缺失可尝试原生认证，已有不安全文件报 `AUTH_BRIDGE`。[login.py](../agy_provider/login.py) 按发起者返回临时授权信息，将单行 code 交给官方 CLI。登录退出成功后仍需 [probe.py](../agy_provider/probe.py) 验证握手、会话与目录。
 - [onboarding.py](../agy_provider/onboarding.py) 管理检测、缓存和宿主模型保存，[routing.py](../agy_provider/routing.py) 读取及修复路由。端点见[模型管理](api.md#模型管理与路由)。
+- [host_registry.py](../agy_provider/host_registry.py) 统一持有共享配置、`WeakSet` 实例注册表及同步监控投影（`instance_monitor_snapshots`、`instance_turn_history_snapshots`、`session_admin_instance`），消除 `host_compat`、`monitoring`、`onboarding` 与 `session_admin` 对 `provider.py` 的循环懒导入。
+
+### 核心模块分层与依赖边界
+
+代码依赖保持单向（由 [test_architecture_boundaries.py](../tests/test_architecture_boundaries.py) 静态锁定）：
+
+1. **纯逻辑叶模块**：`tool_schema.py`、`tool_snapshot.py`、`session_policy.py`、`messages.py`、`schema_formats.py`、`schema_regex.py`、`errors.py`、`config.py`、`builtin_tools.py`、`context_usage.py`，零 `astrbot` 与运行时依赖。
+2. **核心运行时层**：`tools.py`、`transport.py`、`tool_turn.py`、`turn_runner.py`、`sessions.py`，不反向依赖宿主适配或 WebUI 模块，`astrbot` 依赖仅限 `astrbot.api.logger`。
+3. **宿主适配与管理层**：`host_registry.py`、`host_turn.py`、`provider.py`、`host_compat.py`、`onboarding.py`、`monitoring.py`、`session_admin.py`、`routing.py` 与 [main.py](../main.py)，其中 `LLMResponse` 构造与宿主交付契约收敛于 `provider.py`。
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。
 
 ### CLI 子进程环境隔离
