@@ -88,6 +88,16 @@ class HostRegistryOwnershipTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_host_helpers_import_without_astrbot_stub(self):
+        self.run_isolated("""
+import importlib
+import sys
+for name in ('host_registry', 'routing', 'host_compat'):
+    importlib.import_module('agy_provider.' + name)
+assert 'astrbot' not in sys.modules
+assert 'agy_provider.provider' not in sys.modules
+""")
+
     def test_host_helpers_do_not_import_provider_or_sessions(self):
         self.run_isolated("""
 import importlib
@@ -126,6 +136,7 @@ with tempfile.TemporaryDirectory() as root:
         assert provider._settings is settings is host_registry.current_settings()
         newer = Settings(auth_bridge=False, cost_log_enabled=False, enable_tools=True)
         host_registry.configure(newer)
+        assert provider._settings is newer is host_registry.current_settings()
         instance = provider.AgyProvider({'id': 'synthetic', 'model': 'gemini-test'}, {})
         assert instance.settings is newer
         assert instance in provider._instances

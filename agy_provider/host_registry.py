@@ -7,7 +7,6 @@ from weakref import WeakSet
 from .config import Settings
 from .errors import AgyError
 from .process import _join_owned
-from .telemetry import MAX_HISTORY_TURNS, provider_tag, safe_context, safe_label
 
 PROVIDER_TYPE = "agy_acp"
 OWNER = "sl251/astrbot_plugin_antigravity_acp"
@@ -133,6 +132,8 @@ def session_admin_instance(manager, instance_id, *, writing=False):
 
 def _iter_acp_instance_states(manager):
     """枚举宿主已配置的所有 ACP 实例及其当前运行态解析结果。"""
+    from .telemetry import safe_label
+
     for config in list(manager.providers_config):
         merged = manager.get_merged_provider_config(config)
         if merged.get("type") != PROVIDER_TYPE:
@@ -158,6 +159,8 @@ def instance_monitor_snapshots(manager) -> list[dict]:
     仅使用管理器的当前实例；弱引用集合还包含模型列表临时实例及已替换实例，
     不能作为此处的运行态来源。
     """
+    from .telemetry import provider_tag, safe_context, safe_label
+
     rows = []
     for provider_id, merged, inst, active, tools_mode, effective_tools, model in _iter_acp_instance_states(manager):
         latest_context = {
@@ -195,8 +198,12 @@ def instance_monitor_snapshots(manager) -> list[dict]:
     return rows
 
 
-def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> list[dict]:
+def instance_turn_history_snapshots(manager, limit: int | None = None) -> list[dict]:
     """同步导出各 ACP 实例近 24 小时脱敏历史调用明细（只读内存快照）。"""
+    from .telemetry import MAX_HISTORY_TURNS, provider_tag, safe_label
+
+    if limit is None:
+        limit = MAX_HISTORY_TURNS
     rows = []
     for provider_id, merged, inst, active, tools_mode, effective_tools, model in _iter_acp_instance_states(manager):
         if active:
@@ -220,4 +227,3 @@ def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> 
             "turns": turns,
         })
     return rows
-

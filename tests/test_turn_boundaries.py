@@ -175,3 +175,30 @@ class TurnExitTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(self.runtime.telemetry.history[-1]["status"], "ok")
         self.assertEqual(len(self.runtime.telemetry.history), 1)
+
+    async def test_athrow_preserves_error_settlement_and_releases_lease(self):
+        from agy_provider.errors import AgyError
+
+        async def events(client, prompt, broker):
+            try:
+                client.prompt_sent = True
+                yield Event("text", "partial")
+                self.fail("athrow 注入后不应继续推进原生提示词")
+            finally:
+                self.source_closed()
+
+        request = normalize([], "synthetic", None, None, 1024)
+        source = self.runtime.stream(
+            request, "session", "model", "default", provider_id="example",
+        )
+        with patch.object(sessions, "tool_events", events):
+            self.assertEqual((await anext(source)).text, "partial")
+            with self.assertRaises(AgyError):
+                await source.athrow(AgyError("QUOTA", "synthetic"))
+        self.assertEqual(self.actions, [
+            "source_closed", "broker_ended", "lease_released",
+            "broker_closed", "client_closed",
+        ])
+        self.assertEqual(self.runtime.active_leases, 0)
+        self.assertEqual(self.runtime.telemetry.history[-1]["status"], "error")
+        self.assertEqual(self.runtime.telemetry.history[-1]["error_code"], "QUOTA")

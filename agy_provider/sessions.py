@@ -561,7 +561,7 @@ class Runtime:
             self.model_cache_time = time.monotonic()
         return models, identity, start_epoch
 
-    async def stream(
+    def stream(
         self,
         request: ConversationInput,
         key: str | None,
@@ -581,16 +581,15 @@ class Runtime:
         late_tool_result: bool = False,
         queue_deadline: float | None = None,
     ) -> AsyncIterator[Event]:
-        hooks = TurnHooks(
-            select=select,
-            tool_events=tool_events,
-            result_text_bytes=result_text_bytes,
-            monotonic=time.monotonic,
-            warn=logger.warning,
-        )
-        gen = run_stream_turn(
+        return run_stream_turn(
             self, request, key, model, effort, snapshot,
-            hooks=hooks,
+            hooks=lambda: TurnHooks(
+                select=select,
+                tool_events=tool_events,
+                result_text_bytes=result_text_bytes,
+                monotonic=time.monotonic,
+                warn=logger.warning,
+            ),
             meter=meter,
             provider_id=provider_id,
             logical_request_id=logical_request_id,
@@ -603,11 +602,6 @@ class Runtime:
             late_tool_result=late_tool_result,
             queue_deadline=queue_deadline,
         )
-        try:
-            async for event in gen:
-                yield event
-        finally:
-            await gen.aclose()
 
     async def _sweep(self) -> None:
         while True:

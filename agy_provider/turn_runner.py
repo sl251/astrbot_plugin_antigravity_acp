@@ -520,7 +520,7 @@ async def run_stream_turn(
     effort: str,
     snapshot: ToolSnapshot | None = None,
     *,
-    hooks: TurnHooks,
+    hooks: TurnHooks | Callable[[], TurnHooks],
     meter: TurnMeter | None = None,
     provider_id: str = "",
     logical_request_id: str | None = None,
@@ -534,6 +534,8 @@ async def run_stream_turn(
     queue_deadline: float | None = None,
 ) -> AsyncIterator[Event]:
     """在租约内执行一轮，按原有边界关闭事件源和结算取消。"""
+    if callable(hooks):
+        hooks = hooks()
     temporary = key is None
     local_meter = meter
     if local_meter is None:

@@ -54,14 +54,18 @@ from .turn_history import HISTORY_ID, instance_tag
 from .tool_turn import chat_events
 from .tools import ToolSnapshot
 
-_settings = host_registry.current_settings()
 _instances = host_registry._instances
 
 
+def __getattr__(name: str):
+    """兼容旧测试通过 `provider._settings` 读取注册表当前共享配置。"""
+    if name == "_settings":
+        return host_registry.current_settings()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def configure(settings: Settings) -> None:
-    global _settings
     host_registry.configure(settings)
-    _settings = settings
 
 
 class AgyProvider(Provider):
