@@ -29,6 +29,7 @@
 | #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions tests.test_recent_images_and_offload_read -v` |
 | AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
+| #98 架构分层边界、状态所有权与单轮清理契约 | `python -m unittest tests.test_architecture_boundaries tests.test_state_ownership tests.test_turn_boundaries -v` |
 
 改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
@@ -125,6 +126,14 @@ git diff --check
 
 - **官方 CLI 实测（2026-12-09）**。在 Linux AstrBot 容器用官方 CLI 1.5.27 和候选提交 `ac2b86f` 验证历史图片重建回放。一次生成附带一张仅存在于宿主历史中的合成图片，无历史裁剪。Gemini 4 Hydrogen 正确读出了仅在图中的校验码。发布收尾沿用该历史图片实现。
 - **权限边界**。以同版官方 CLI 在空白隔离目录核对 ACP v1 握手，无生成请求。已验证的协议能力与贡献者实测记录未提供可验证的 MCP 图片到落盘文件关联，本版维持默认拒绝。定向回归覆盖 MCP 单次授权、内嵌返图、文件读取拒绝、扫描错误隔离和关闭时清理。[PR #95](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/95)
+
+### #98 核心架构与模块边界重构验收（PR #99）
+
+- **范围与基线**：基于 `0e39afc`（v0.14.0），在不改变版本号、配置或对外契约的前提下分批拆分 `tool_schema.py`、`tool_snapshot.py`、`session_policy.py`、`host_registry.py`、`turn_runner.py`、`host_turn.py`，收敛 `ToolBroker` 权限账本并消除循环懒导入；新增架构边界、状态所有权与单轮关闭契约回归，后续含诊断字面量修复提交 `b6e6ff1`。[#98](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/98) · [PR #99](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/99)
+- **离线与 CI**：Windows（Python 3.12.10）`1a5264a` 全量 610 项全绿（577 通过、33 跳过，`-W error::ResourceWarning` 零告警），Node `97/97` 通过；PR #99 最新代码提交 `b6e6ff1` 的 Ubuntu/Windows × Python 3.11/3.12、macOS 隔离、断网 Docker 专项及固定 4.29.4 runner 契约（14/14）全部通过。
+- **Linux 容器与真实 CLI 实机（2026-12-10，`xiaoyu` `astrbot` 容器，提交 `1a5264a`）**：容器（Python 3.12.13）离线全量 610 项全绿（585 通过、25 跳过）；注入 AstrBot `4.30.0` `tool_loop_agent_runner.py` 运行 `tests.test_host_replay` 8 通过（2 项 4.29.4 用例跳过），`install_host_compat`/`uninstall_host_compat` 验证通过。使用官方原生二进制 `/AstrBot/data/tools/agy/antigravity`（CLI `1.5.27`，模型 `gemini-4-hydrogen`）完成隔离实测：`probe` 通过（5 个模型）、两轮对话复用（第 1 轮 `reused=False`、第 2 轮 `reused=True`）及 MCP 工具桥单次授权交接回填闭环（`tool_calls=1`、`status=ok`）。
+- **最终只读架构审核（`gpt-6.2-sol` `xhigh`，范围 `0e39afc..b6e6ff1`）**：结论为“可合并”，0 项阻断性回归或安全/并发缺陷；非阻断记录：`tests/test_architecture_boundaries.py` 中 `HOST_ADAPTER_MODULES` 暂未列入 `routing` 与 `session_admin`（目标范围内无对应反向导入，保留为后续维护守卫补充项）。
+- **未验证边界**：`b6e6ff1` 与纯文档收尾提交未重复触发真实 CLI 实机；Windows/macOS 实机 CLI、真实 WebUI iframe 交互、高并发长工具生产流量与多轮图片/超时回填真机流量未实机覆盖。
 
 ## 交付报告
 

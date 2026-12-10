@@ -87,7 +87,7 @@ GET `monitor/turns` 使用 schema v1，仅由前端折叠明细面板按需读�
 
 ## 当前会话与受控重建
 
-GET `monitor/sessions?instance=...` 只接受一个 `instance` 参数，值取自 `monitor/status.instances[].instance_id`，为加载期生成的 32 字符小写十六进制不透明标识。缺失、重复、额外参数或标识格式非法返回 `400 CONFIG`。返回 `200 {schema_version: 1, instance, sampled_at, sessions: [...]}`，采样时间为 UTC。只读枚举该实例内有稳定身份的会话及其退役项。找不到唯一匹配的加载实例、配置缺失/重复或类型不符返回 `404 PROVIDER_NOT_FOUND`，配置未启用返回 `409 PROVIDER_INACTIVE`，服务或 runtime 已关闭返回 `503 CLOSED`。[实例核验](../agy_provider/provider.py)
+GET `monitor/sessions?instance=...` 只接受一个 `instance` 参数，值取自 `monitor/status.instances[].instance_id`，为加载期生成的 32 字符小写十六进制不透明标识。缺失、重复、额外参数或标识格式非法返回 `400 CONFIG`。返回 `200 {schema_version: 1, instance, sampled_at, sessions: [...]}`，采样时间为 UTC。只读枚举该实例内有稳定身份的会话及其退役项。找不到唯一匹配的加载实例、配置缺失/重复或类型不符返回 `404 PROVIDER_NOT_FOUND`，配置未启用返回 `409 PROVIDER_INACTIVE`，服务或 runtime 已关闭返回 `503 CLOSED`。[实例核验](../agy_provider/host_registry.py)
 
 | 每行字段 | 语义 |
 | --- | --- |
