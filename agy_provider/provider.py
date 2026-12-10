@@ -3,16 +3,27 @@
 import asyncio
 import copy
 import inspect
-import re
 import secrets
 from collections.abc import AsyncIterator
 from pathlib import Path
-from weakref import WeakSet
 
 from astrbot.api import logger
 from astrbot.api.provider import LLMResponse, Provider
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
+from . import host_registry
+from .host_registry import (
+    DEFAULT_CONFIG,
+    OWNER,
+    PROVIDER_TYPE,
+    _iter_acp_instance_states,
+    active_instances,
+    instance_cost_snapshots,
+    instance_monitor_snapshots,
+    instance_turn_history_snapshots,
+    session_admin_instance,
+    terminate_all,
+)
 from .builtin_tools import BuiltinDenied, builtin_tools_configured
 from .config import Settings, VALID_THOUGHT_LEVELS
 from .errors import AgyError
@@ -30,24 +41,8 @@ from .turn_history import HISTORY_ID, instance_tag
 from .tool_turn import chat_events
 from .tools import ToolSnapshot
 
-PROVIDER_TYPE = "agy_acp"
-OWNER = "sl251/astrbot_plugin_antigravity_acp"
-DEFAULT_CONFIG = {
-    "id": PROVIDER_TYPE,
-    "type": PROVIDER_TYPE,
-    "provider": PROVIDER_TYPE,
-    "provider_type": "chat_completion",
-    "enable": False,
-    "key": [""],
-    "model": "",
-    "modalities": ["text"],
-    "custom_extra_body": {
-        "agy_thought_level": "default",
-        "agy_tools_mode": "inherit",
-    },
-}
-_settings = Settings()
-_instances: WeakSet = WeakSet()
+_settings = host_registry.current_settings()
+_instances = host_registry._instances
 
 
 def _is_temporary(part):
@@ -114,19 +109,8 @@ def _restore_user_text_markers(message, original, extras):
 
 def configure(settings: Settings) -> None:
     global _settings
+    host_registry.configure(settings)
     _settings = settings
-
-
-async def terminate_all() -> None:
-    # Also includes temporary model-list providers made by the dashboard.
-    instances = list(_instances)
-    remaining = BACKGROUND_RUNTIMES.difference(inst.runtime for inst in instances)
-    results = await asyncio.gather(*(inst.terminate() for inst in instances),
-                                   *(runtime.close() for runtime in remaining),
-                                   return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
 
 
 def resolve_tools_mode(
@@ -142,158 +126,6 @@ def resolve_tools_mode(
     if not plugin_enabled or provider_mode == "chat" or tool_choice == "none":
         return False
     return True
-
-
-def active_instances() -> list:
-    return [inst for inst in list(_instances) if not inst.runtime.stopped]
-
-
-def instance_cost_snapshots() -> list[dict]:
-    rows = []
-    for inst in active_instances():
-        extra = inst.provider_config.get("custom_extra_body") or {}
-        tools_mode = extra.get("agy_tools_mode", "inherit")
-        if tools_mode not in {"inherit", "chat", "tools"}:
-            tools_mode = "invalid"
-        effective_mode = (
-            "tools"
-            if inst.settings.enable_tools and tools_mode in {"inherit", "tools"}
-            else "chat"
-        )
-        rows.append(
-            {
-                "provider_id": inst.provider_id,
-                "model": inst.get_model(),
-                "tools_mode": tools_mode,
-                "effective_mode": effective_mode,
-                "summary": inst.runtime.telemetry.summarize(),
-                "pool": inst.runtime.pool_stats(),
-            }
-        )
-    return rows
-
-
-def session_admin_instance(manager, instance_id, *, writing=False):
-    """按加载期生成的不透明实例标识定位当前运行实例，并核验宿主配置唯一性。"""
-    if not isinstance(instance_id, str) or not re.fullmatch(r"[0-9a-f]{32}", instance_id):
-        raise AgyError("CONFIG", "实例标识无效。")
-    loaded = [
-        (pid, inst) for pid, inst in manager.inst_map.items()
-        if isinstance(inst, AgyProvider) and getattr(inst, "admin_id", None) == instance_id
-    ]
-    if len(loaded) != 1:
-        if writing:
-            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
-        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
-    provider_id, inst = loaded[0]
-    if inst.provider_id != provider_id:
-        if writing:
-            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
-        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
-    matches = [row for row in manager.providers_config if row.get("id") == provider_id]
-    config = manager.get_merged_provider_config(matches[0]) if len(matches) == 1 else {}
-    if config.get("type") != PROVIDER_TYPE:
-        if writing:
-            raise AgyError("SESSION_NOT_FOUND", "会话已失效。")
-        raise AgyError("PROVIDER_NOT_FOUND", "未找到唯一的 ACP 实例。")
-    # 沿用 AstrBot 4.29.4 的真值启用判定，避免 enable: 1 等合法配置被误判停用。
-    if not config.get("enable"):
-        raise AgyError("PROVIDER_INACTIVE", "实例尚未启用或加载。")
-    if inst.runtime.stopped:
-        raise AgyError("CLOSED", "实例正在关闭。")
-    return inst
-
-
-def _iter_acp_instance_states(manager):
-    """枚举宿主已配置的所有 ACP 实例及其当前运行态解析结果。"""
-    for config in list(manager.providers_config):
-        merged = manager.get_merged_provider_config(config)
-        if merged.get("type") != PROVIDER_TYPE:
-            continue
-        provider_id = config.get("id")
-        inst = manager.inst_map.get(provider_id)
-        active = (isinstance(inst, AgyProvider) and not inst.runtime.stopped
-                  and inst.provider_id == provider_id)
-        settings = inst.settings if active else _settings
-        running_config = inst.provider_config if active else merged
-        tools_mode = (running_config.get("custom_extra_body") or {}).get("agy_tools_mode", "inherit")
-        if tools_mode not in {"inherit", "chat", "tools"}:
-            tools_mode = "invalid"
-        effective_tools = settings.enable_tools and tools_mode in {"inherit", "tools"}
-        model = safe_label(inst.get_model() if active else
-                           merged.get("model") or (merged.get("model_config") or {}).get("model", ""))
-        yield provider_id, merged, inst, active, tools_mode, effective_tools, model
-
-
-def instance_monitor_snapshots(manager) -> list[dict]:
-    """Synchronous snapshot on AstrBot's event loop: no await, I/O or AGY calls.
-
-    Only the manager's current instance counts. WeakSet also contains temporary
-    model-list providers and replaced instances, so it is unsuitable here.
-    """
-    rows = []
-    for provider_id, merged, inst, active, tools_mode, effective_tools, model in _iter_acp_instance_states(manager):
-        latest_context = {
-            **safe_context({}), "source": "not_reported",
-            "scope": "latest_live_session", "model": model,
-        }
-        if active:
-            # Historical turn records are not a live context. Closed/dead,
-            # replaced and different-model sessions cannot supply this sample.
-            samples = []
-            for session in inst.runtime.sessions.values():
-                if session.model != model or session.client is None or not session.client.alive:
-                    continue
-                sample = safe_context(session.client.context_usage.summary())
-                if sample["observed_at"] is not None:
-                    samples.append(sample)
-            if samples:
-                latest_context.update(max(samples, key=lambda s: s["observed_at"]))
-                latest_context["source"] = "acp_usage_update"
-        history_now = inst.runtime.telemetry.clock() if active else None
-        rows.append({
-            # 展示字段保持原 256 字符投影；管理请求使用加载期不透明 instance_id 避免完整 ID 进入 URL。
-            "provider_id": safe_label(provider_id),
-            "instance_id": inst.admin_id if active else None,
-            "provider_tag": provider_tag(provider_id), "model": model,
-            "enabled": bool(merged.get("enable")),
-            "tools_mode": tools_mode, "effective_mode": "tools" if effective_tools else "chat",
-            "tools_enabled": bool(effective_tools),
-            "runtime_state": "active" if active else "configured",
-            "pool": inst.runtime.pool_stats() if active else None,
-            "summary": inst.runtime.telemetry.monitor_summary(now=history_now) if active else None,
-            "history_storage": inst.runtime.telemetry.history_storage if active else None,
-            "latest_context": latest_context,
-            "recent_turns": inst.runtime.telemetry.safe_recent_turns(20, now=history_now) if active else [],
-        })
-    return rows
-
-
-def instance_turn_history_snapshots(manager, limit: int = MAX_HISTORY_TURNS) -> list[dict]:
-    """同步导出各 ACP 实例近 24 小时脱敏历史调用明细（只读内存快照）。"""
-    rows = []
-    for provider_id, merged, inst, active, tools_mode, effective_tools, model in _iter_acp_instance_states(manager):
-        if active:
-            history_now = inst.runtime.telemetry.clock()
-            turns = inst.runtime.telemetry.safe_turn_history(limit, now=history_now)
-            total_turns = len(inst.runtime.telemetry.history)
-        else:
-            turns = []
-            total_turns = None
-        rows.append({
-            "provider_id": safe_label(provider_id),
-            "provider_tag": provider_tag(provider_id),
-            "model": model,
-            "enabled": bool(merged.get("enable")),
-            "tools_mode": tools_mode,
-            "effective_mode": "tools" if effective_tools else "chat",
-            "tools_enabled": bool(effective_tools),
-            "runtime_state": "active" if active else "configured",
-            "history_storage": inst.runtime.telemetry.history_storage if active else None,
-            "total_turns": total_turns,
-            "turns": turns,
-        })
-    return rows
 
 
 async def _close_children(tasks, source=None):
@@ -353,7 +185,7 @@ class AgyProvider(Provider):
 
     def __init__(self, provider_config: dict, provider_settings: dict):
         super().__init__(provider_config, provider_settings)
-        self.settings = _settings
+        self.settings = host_registry.current_settings()
         self.provider_id = str(provider_config.get("id", PROVIDER_TYPE))
         self.admin_id = secrets.token_hex(16)
         self.set_model(
@@ -370,7 +202,7 @@ class AgyProvider(Provider):
         )
         self.image_fingerprints = ImageFingerprints()
         self.warned_tools = False
-        _instances.add(self)
+        host_registry.register_instance(self)
 
     def get_current_key(self) -> str:
         return ""
@@ -972,3 +804,6 @@ class AgyProvider(Provider):
                     self.runtime.delivered_signals.add(signal)
             if not handed_off and not done_seen and not meter.finished:
                 meter.finish(status=exit_status, error_code=exit_code)
+
+
+host_registry.register_provider_class(AgyProvider)

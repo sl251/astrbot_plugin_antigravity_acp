@@ -341,7 +341,7 @@ class SessionRebuildTests(unittest.IsolatedAsyncioTestCase):
                     waiting.set()
                     return resolve(*args, **kwargs)
                 config = self.manager.providers_config[0]
-                with patch.object(self.module, "session_admin_instance", side_effect=observe):
+                with patch("agy_provider.session_admin.session_admin_instance", side_effect=observe):
                     async with self.runtime.pool:
                         task = asyncio.create_task(self.post(handle))
                         await asyncio.wait_for(waiting.wait(), 2)

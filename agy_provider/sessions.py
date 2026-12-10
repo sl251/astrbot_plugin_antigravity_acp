@@ -821,14 +821,7 @@ class Runtime:
                 client, broker = session.client, session.broker
                 client.on_auto_builtin = local_meter.mark_auto_builtin_possible
                 if broker:
-                    session.broker.count = 0
-                    session.broker.result_bytes = 0
-                    session.broker.notifications.clear()
-                    session.broker.read_calls.clear()
-                    session.broker.read_args.clear()
-                    session.broker.search_calls.clear()
-                    session.broker.search_args.clear()
-                    session.broker.on_builtin_call = local_meter.record_builtin_call
+                    broker.begin_turn(on_builtin_call=local_meter.record_builtin_call)
                 text_parts = []
                 # Reset before a reused client's next turn, including errors
                 # before its async generator starts writing the prompt.
@@ -957,12 +950,7 @@ class Runtime:
                     local_meter.observe_client(client)
                     local_meter.auto_builtin_possible |= getattr(client, "auto_builtin_possible", False)
                     if broker:
-                        broker.active_snapshot = broker.snapshot
-                        broker.on_builtin_call = None
-                        broker.read_calls.clear()
-                        broker.read_args.clear()
-                        broker.search_calls.clear()
-                        broker.search_args.clear()
+                        broker.end_turn()
                 # Partial/cancelled turns never become a reusable history prefix.
                 short_circuited = (
                     isinstance(failure_exc, AgyError) and failure_exc.no_retry

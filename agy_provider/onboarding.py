@@ -23,6 +23,7 @@ from .config import VALID_THOUGHT_LEVELS
 from .quota import QuotaService
 from .turn_history import HISTORY_ID, valid_history_id
 from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
+from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
 from .login import LoginFlow
@@ -166,11 +167,7 @@ def environment(settings=None):
 
 
 def _provider_defaults():
-    """读取适配器默认模板与类型标识；离线测试无宿主 provider 模块时回退到本地常量。"""
-    try:
-        from .provider import DEFAULT_CONFIG, PROVIDER_TYPE
-    except ImportError:
-        from .routing import DEFAULT_CONFIG, PROVIDER_TYPE
+    """返回共享注册表中的默认模板与类型标识。"""
     return DEFAULT_CONFIG, PROVIDER_TYPE
 
 
@@ -361,10 +358,6 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
         self.quota.invalidate(cancel_task=True)
-        try:
-            from .provider import active_instances
-        except ImportError:
-            return
         for inst in active_instances():
             inst.runtime.invalidate_model_cache()
 

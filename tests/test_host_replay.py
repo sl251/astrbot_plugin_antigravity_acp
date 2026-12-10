@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from tests import astrbot_stub  # 安装离线宿主日志替身。
 from agy_provider.errors import AgyError
 from agy_provider.host_compat import install_host_compat, uninstall_host_compat
 

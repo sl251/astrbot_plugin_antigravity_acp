@@ -14,8 +14,6 @@ from .builtin_tools import (
     BuiltinDenied,
     builtin_notice,
     is_known_builtin,
-    read_args_digest,
-    read_target,
     supports_read,
 )
 from .config import Settings
@@ -23,7 +21,6 @@ from .context_usage import ContextUsage
 from .errors import AgyError, classified_error, remote_error
 from .notices import RetryNoticeGuard, TerminalNoticeGuard
 from .process import build_child_env, spawn, stop_process
-from .tools import CALL_MCP_TOOL_NAME
 
 if TYPE_CHECKING:
     from .models import ModelSelection
@@ -32,6 +29,31 @@ _COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9._:-]{0,63}")
 _MAX_ADVERTISED_COMMANDS = 256
 _MAX_PENDING_COMMAND_SESSIONS = 4
 _COMMAND_DISCOVERY_GRACE = 0.25
+
+
+def _select_unique_allow_once(options: object) -> str | None:
+    """校验权限选项格式，仅返回唯一的一次性授权标识。"""
+    if not isinstance(options, list):
+        return None
+    identifiers = set()
+    once = []
+    for option in options:
+        if not isinstance(option, dict):
+            return None
+        option_id = option.get("optionId")
+        if (
+            not isinstance(option_id, str)
+            or not option_id.strip()
+            or option_id in identifiers
+            or option.get("kind") not in (
+                "allow_once", "allow_always", "reject_once", "reject_always"
+            )
+        ):
+            return None
+        identifiers.add(option_id)
+        if option.get("kind") == "allow_once":
+            once.append(option_id)
+    return once[0] if len(once) == 1 else None
 
 
 @dataclass
@@ -462,11 +484,7 @@ class AcpClient:
             window = window.rsplit(b"\n", 1)[-1] if b"\n" in window else window
 
     def _permission_option(self, params: object) -> tuple[str, str] | None:
-        """Bind a one-time grant to a live observation before returning its option.
-
-        This is not host approval or execution. The later tools/call still passes
-        the broker's session/schema/budget checks and AstrBot's executor. A scoped read additionally reserves its budget before the reply.
-        """
+        """通过当前会话门禁及调用账本核验后，选择唯一的一次性授权选项。"""
         broker = self.tool_broker
         if (
             not self.alive
@@ -489,58 +507,10 @@ class AcpClient:
             return None
         if call.get("status") not in ("pending", "in_progress"):
             return None
-        if call.get("name") == "read_file":
-            observed = broker.read_calls.get(ident)
-            args_key = read_args_digest(call.get("rawInput"))
-            if (not self.verified_read or not observed or observed[1] != "pending"
-                    or call.get("status") != "pending"
-                    or not broker.settings.enable_tools or broker.settings.builtin_read_file != "allow_once"
-                    or read_target(call, broker.read_workspace) != observed[0]
-                    or (ident in broker.read_args and args_key != broker.read_args[ident])
-                    or ident in broker.read_decisions or broker.read_ledger_full
-                    or broker.count >= broker.settings.tool_max_calls):
-                return None
-        else:
-            call_name = call.get("name")
-            name = broker.active_snapshot.notification_name(call_name, call)
-            observed = broker.notifications.get(ident)
-            observed_wrapped = bool(observed[3]) if observed and len(observed) >= 4 else False
-            if (
-                name is None
-                and call_name == CALL_MCP_TOOL_NAME
-                and observed_wrapped
-                and "args" not in call
-                and "rawInput" not in call
-                and observed[0] in broker.active_snapshot.to_wire
-            ):
-                name = observed[0]
-            if (name is None or not observed or observed[0] != name
-                    or (call_name == CALL_MCP_TOOL_NAME) != observed_wrapped
-                    or observed[1] not in ("pending", "in_progress")
-                    or not broker.permission_args_match(ident, call)):
-                return None
-        options = params.get("options")
-        if not isinstance(options, list):
+        if not broker.authorize_permission(call, verified_read=self.verified_read):
             return None
-        identifiers = set()
-        once = []
-        for option in options:
-            if not isinstance(option, dict):
-                return None
-            option_id = option.get("optionId")
-            if (
-                not isinstance(option_id, str)
-                or not option_id.strip()
-                or option_id in identifiers
-                or option.get("kind") not in (
-                    "allow_once", "allow_always", "reject_once", "reject_always"
-                )
-            ):
-                return None
-            identifiers.add(option_id)
-            if option.get("kind") == "allow_once":
-                once.append(option_id)
-        return (ident, once[0]) if len(once) == 1 else None
+        option_id = _select_unique_allow_once(params.get("options"))
+        return (ident, option_id) if option_id is not None else None
 
     async def _reject_request(self, obj: dict) -> None:
         # Deny by default; an allow-once MCP transit grant never executes a tool.
@@ -550,12 +520,7 @@ class AcpClient:
             if grant is not None:
                 ident, option_id = grant
                 self.permission_grants.add(ident)
-                if obj["params"]["toolCall"].get("name") == "read_file":
-                    broker = self.tool_broker
-                    broker.read_decisions[ident] = True
-                    broker.count += 1
-                    if broker.on_builtin_call:
-                        broker.on_builtin_call()
+                self.tool_broker.record_permission_grant(obj["params"]["toolCall"])
                 reply["result"] = {
                     "outcome": {"outcome": "selected", "optionId": option_id}
                 }
@@ -573,9 +538,8 @@ class AcpClient:
                     call = call if isinstance(call, dict) else {}
                     name, ident = call.get("name"), call.get("toolCallId")
                     broker = self.tool_broker
-                    if (broker and isinstance(ident, str) and ident in broker.read_calls
-                            and not broker.read_ledger_full):
-                        broker.read_decisions.setdefault(ident, False)
+                    if broker:
+                        broker.record_permission_denial(call)
                     if len(self.permission_errors) < 128:
                         self.permission_errors.append(PermissionDenial(
                             method="session/request_permission",
@@ -656,11 +620,11 @@ class AcpClient:
         if not isinstance(kind, str):
             raise AgyError("PROTOCOL", "ACP 通知类型无效。")
         if kind in ("tool_call", "tool_call_update"):
-            ident = update.get("toolCallId")
-            if update.get("name") == "search_web" or (
-                isinstance(ident, str) and self.tool_broker is not None
-                and ident in self.tool_broker.search_seen
-            ):
+            is_search = (
+                self.tool_broker.is_search_call(update) if self.tool_broker is not None
+                else update.get("name") == "search_web"
+            )
+            if is_search:
                 self.auto_builtin_possible = True
                 if self.on_auto_builtin is not None:
                     self.on_auto_builtin()

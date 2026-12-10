@@ -144,10 +144,16 @@ def classify_rebuild(
         ):
             reasons.append("tool_hash_changed")
         broker = getattr(session, "broker", None)
-        if broker is not None and max(len(getattr(broker, "seen", ())),
-                                      len(getattr(broker, "read_decisions", ())),
-                                      len(getattr(broker, "search_seen", ()))) >= 4000:
-            reasons.append("tool_ledger_limit")
+        if broker is not None:
+            ledger_near_limit = getattr(broker, "ledger_near_limit", None)
+            near_limit = (
+                ledger_near_limit(4000) if callable(ledger_near_limit)
+                else max(len(getattr(broker, "seen", ())),
+                         len(getattr(broker, "read_decisions", ())),
+                         len(getattr(broker, "search_seen", ()))) >= 4000
+            )
+            if near_limit:
+                reasons.append("tool_ledger_limit")
         if history_relation == "host_trim":
             reasons.append("history_host_trim")
         elif history_relation == "rewrite":

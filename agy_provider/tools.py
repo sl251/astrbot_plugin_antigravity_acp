@@ -115,6 +115,87 @@ class ToolBroker:
         self.audit_sink = None
         self.transport = BridgeTransport(tcp=os.name == "nt")
 
+    def authorize_permission(self, call: dict, *, verified_read: bool) -> bool:
+        """核验已观察调用的状态、参数、当前工具集合与读取预算。"""
+        ident = call.get("toolCallId")
+        if call.get("name") == "read_file":
+            observed = self.read_calls.get(ident)
+            args_key = read_args_digest(call.get("rawInput"))
+            if (not verified_read or not observed or observed[1] != "pending"
+                    or call.get("status") != "pending"
+                    or not self.settings.enable_tools or self.settings.builtin_read_file != "allow_once"
+                    or read_target(call, self.read_workspace) != observed[0]
+                    or (ident in self.read_args and args_key != self.read_args[ident])
+                    or ident in self.read_decisions or self.read_ledger_full
+                    or self.count >= self.settings.tool_max_calls):
+                return False
+        else:
+            call_name = call.get("name")
+            name = self.active_snapshot.notification_name(call_name, call)
+            observed = self.notifications.get(ident)
+            observed_wrapped = bool(observed[3]) if observed and len(observed) >= 4 else False
+            if (
+                name is None
+                and call_name == CALL_MCP_TOOL_NAME
+                and observed_wrapped
+                and "args" not in call
+                and "rawInput" not in call
+                and observed[0] in self.active_snapshot.to_wire
+            ):
+                name = observed[0]
+            if (name is None or not observed or observed[0] != name
+                    or (call_name == CALL_MCP_TOOL_NAME) != observed_wrapped
+                    or observed[1] not in ("pending", "in_progress")
+                    or not self.permission_args_match(ident, call)):
+                return False
+        return True
+
+    def record_permission_grant(self, call: dict) -> None:
+        """在协议应答前登记一次性读取授权并占用共享预算。"""
+        if call.get("name") == "read_file":
+            ident = call.get("toolCallId")
+            self.read_decisions[ident] = True
+            self.count += 1
+            if self.on_builtin_call:
+                self.on_builtin_call()
+
+    def record_permission_denial(self, call: dict) -> None:
+        """为已观察的读取保留拒绝记录，防止后续重复授权。"""
+        ident = call.get("toolCallId")
+        if isinstance(ident, str) and ident in self.read_calls and not self.read_ledger_full:
+            self.read_decisions.setdefault(ident, False)
+
+    def is_search_call(self, update: dict) -> bool:
+        """识别搜索初始通知及省略名称的后续通知。"""
+        ident = update.get("toolCallId")
+        return update.get("name") == "search_web" or (
+            isinstance(ident, str) and ident in self.search_seen
+        )
+
+    def begin_turn(self, *, on_builtin_call=None) -> None:
+        """重置单轮观察与预算，保留会话级防重放账本。"""
+        self.count = 0
+        self.result_bytes = 0
+        self.notifications.clear()
+        self.read_calls.clear()
+        self.read_args.clear()
+        self.search_calls.clear()
+        self.search_args.clear()
+        self.on_builtin_call = on_builtin_call
+
+    def end_turn(self) -> None:
+        """结束单轮观察并恢复会话工具快照。"""
+        self.active_snapshot = self.snapshot
+        self.on_builtin_call = None
+        self.read_calls.clear()
+        self.read_args.clear()
+        self.search_calls.clear()
+        self.search_args.clear()
+
+    def ledger_near_limit(self, limit: int = 4000) -> bool:
+        """判断会话级防重放账本是否达到重建阈值。"""
+        return max(len(self.seen), len(self.read_decisions), len(self.search_seen)) >= limit
+
     def record_outcome(self, call):
         self.audit[call.id] = call.state
         if self.audit_sink is not None:
