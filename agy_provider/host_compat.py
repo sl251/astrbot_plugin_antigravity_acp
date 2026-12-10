@@ -14,6 +14,7 @@ from functools import wraps
 from typing import Any
 
 from .errors import AgyError
+from .host_registry import OWNER
 
 
 @dataclass
@@ -258,12 +259,10 @@ async def _close_matching_turns(providers, signal, logger):
 
 
 def install_host_compat(runner_cls=None, *, owner=None, logger):
-    """Install once, retaining whatever third-party chain is currently present.
+    """安装可撤销的宿主兼容层，保留当前第三方包装链。
 
-    The plugin entry point supplies the logger from astrbot.api.
-    Lazy imports let tests exercise the exact seam without an AstrBot install.
-    OWNER must come from the provider source: historical owner strings must not
-    broaden this scope. Production callers use the actual constant by default.
+    入口提供 astrbot.api 的日志对象；宿主 runner 按需导入，便于离线注入契约替身。
+    默认所有者统一取共享注册表中的当前标识，避免历史标识扩大兼容层作用域。
     """
     if logger is None:
         raise TypeError("logger must be supplied by the caller")
@@ -274,8 +273,6 @@ def install_host_compat(runner_cls=None, *, owner=None, logger):
 
         runner_cls = ToolLoopAgentRunner
     if owner is None:
-        from .provider import OWNER
-
         owner = OWNER
     current = _patches.get(runner_cls)
     if current is not None and current.enabled:

@@ -7,6 +7,7 @@ import struct
 from itertools import chain
 
 from .errors import AgyError
+from .host_registry import session_admin_instance
 from .telemetry import safe_context, safe_model_id
 
 
@@ -104,8 +105,6 @@ def session_snapshot(runtime, instance_id, scope):
 
 
 async def rebuild_session(service, instance_id, handle):
-    from .provider import session_admin_instance
-
     instance = session_admin_instance(service.context.provider_manager, instance_id, writing=True)
     runtime = instance.runtime
     async with runtime.pool:

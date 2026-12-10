@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from .onboarding import PLUGIN_NAME
 from .errors import AgyError
+from .host_registry import instance_monitor_snapshots, instance_turn_history_snapshots, session_admin_instance
 from .session_admin import session_snapshot
 from .routing import dashboard_admin, routing_snapshot
 from .telemetry import MAX_HISTORY_TURNS, daily_snapshot, failure_snapshot
@@ -30,7 +31,6 @@ class Monitoring:
 
     async def handle(self, resource="status"):
         from astrbot.api.web import json_response, request
-        from .provider import instance_monitor_snapshots, instance_turn_history_snapshots
 
         # AstrBot authenticates the dashboard session before dispatch. Its
         # dashboard has one configured admin username, not a chat-platform ID.
@@ -45,8 +45,6 @@ class Monitoring:
             return web_error("CLOSED", "插件已停用。", 503)
         try:
             if resource == "sessions":
-                from .provider import session_admin_instance
-
                 query = request.query
                 ids = query.getlist("instance")
                 if set(query.keys()) != {"instance"} or len(ids) != 1:

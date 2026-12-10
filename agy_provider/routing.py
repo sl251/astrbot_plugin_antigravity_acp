@@ -9,24 +9,10 @@ from collections import OrderedDict
 
 from .config import VALID_THOUGHT_LEVELS
 from .errors import AgyError
+from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE
 from .process import cli_changed, configured_binary_identity
 
 VALID_TOOLS_MODES = ("inherit", "chat", "tools")
-PROVIDER_TYPE = "agy_acp"
-DEFAULT_CONFIG = {
-    "id": PROVIDER_TYPE,
-    "type": PROVIDER_TYPE,
-    "provider": PROVIDER_TYPE,
-    "provider_type": "chat_completion",
-    "enable": False,
-    "key": [""],
-    "model": "",
-    "modalities": ["text"],
-    "custom_extra_body": {
-        "agy_thought_level": "default",
-        "agy_tools_mode": "inherit",
-    },
-}
 
 
 def compute_acp_modalities(settings, tools_mode: str) -> list[str]:

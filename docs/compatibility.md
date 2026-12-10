@@ -11,8 +11,8 @@
 | 4.29.4 `host_compat.py` | 仅拦截本 Provider 触发的交付后 fallback/retry，其他 Provider 自身的运行原样透传。#45 通过 runner 步数和 signal 识别无工具收尾 | 宿主 runner 异常处理可能重复生成，甚至重复有副作用工具 | 目标 AstrBot 版本原生保证不重放；须核对该版本真实 runner 的备用 Provider 调用数，并回归正常收尾、超时恢复与拒绝旧结果 |
 | 4.30 `host_compat.py` / `routing.py` | 按每轮实际候选切换 `tool_schema_mode`、`req.func_tool` 与临时 `session_id`；结束清理按本次 `_abort_signal` 匹配；读取 4.30 的 `agent.runtime=astrbot`、两参数路由解析和 `request.conversation.cid` | 4.30 runner 可取消并重启同一步，混合备用链会中途切换 Provider；旧逻辑会在原生候选上残留 ACP schema，或在 steering 后误清后续 run | 目标版本原生按候选提供 schema 与独立 run 身份；用真实 runner/manager 回归混合链、steering、工具回填与结束清理后，再按版本拆分或退役 |
 | #56 `host_compat.py` / `provider.py` | ACP 请求每步调用宿主计数器，按当前消息估算压缩所需的上下文占用。ACP 累计用量由插件监控与 `/agy cost` 提供 | 4.29.4 将 `LLMResponse.usage.total` 同时用于统计和上下文压缩，累计工具轮用量会让短会话反复压缩 | 核对目标宿主能分开记录用量和上下文，并验证旧会话、工具结果和切换 Provider 后的压缩判断 |
-| #33 `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
-| #58 `messages.py` / `transport.py` / `sessions.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
+| #33 `host_turn.py` / `provider.py` / `messages.py` | 仅将确认带临时标记的当前用户文本从预期回放中排除；字典缺标记时按原始附加文本顺序及位置逐项核对 | AstrBot 4.29.4 序列化消息时会丢失私有标记，但持久化时仍会丢弃对应内容 | 宿主向 Provider 保留临时标记或直接提供持久化视图，并通过临时文本、真实编辑、工具回填回归后，可移除字典匹配 |
+| #58 `messages.py` / `transport.py` / `turn_runner.py` | 历史、工具交换和瞬态上下文的 JSON 包装体将斜杠编码为 `\u002f`。发送前在纯文本中的内置及当前会话通告的命令斜杠后插入 `\u200b`，宿主消息与指纹保持原值。含斜杠的首轮最多等待 250 ms 接收通告，超时使用内置命令名单 | `agy acp` 1.5.20 扫描整个 prompt，且无 `--disable-slash-commands` 参数 | 官方 CLI 提供显式禁用参数，或确认其仅解析显式命令。用真实 CLI 验证历史、工具结果、附加文本与复用轮后可退役 |
 | #7 `notices.py` / `errors.py` | 对 CLI 的跨分片重试提示做有界识别，避免把容量告警当正文并做保守分类 | 上游错误不总有稳定结构化字段；用户曾遇到 `API error (attempt N)` 进入回答 | CLI/ACP 提供可靠的结构化错误，且真实告警/部分正文场景全部通过回归；不能仅凭单条日志删除 |
 | #63 `process.py` / `probe.py` / `sessions.py` / `onboarding.py` / `quota.py` | 用已解析路径和文件元数据识别 CLI 替换；检测过程交叉核对版本和帮助，新会话使用当前 CLI，旧报告、权限提示、目录/档位和额度失效；额度探测按 CLI 版本分流 `agy usage --json`（≥ 1.5.22）与兼容 `/usage`（1.5.17～1.5.21） | 官方 CLI 可原子更新，版本、帮助和 ACP 结果属于各自的进程；元数据不一致时不能沿用旧证据，且 ACP 尚无原生额度协议 | 官方提供可绑定本次进程的版本及受协商能力、可确认的 ACP 原生额度接口后，再分别退役探测和门槛；仍需验证更新竞态和在用会话不受影响 |
 | #94 `quota.py` | 额度桶缺少 `reset_time` 时投影为 `null` | 官方 `agy usage --json` 可省略重置时间 | 以官方稳定的数据契约和实际返回样本核对缺省、空值及有时间戳的额度桶 |
@@ -23,8 +23,8 @@
 | 位置 | 必须维持的契约 |
 | --- | --- |
 | #12 `transport.py` / `tool_turn.py` | 只允许当前活跃 prompt 中已观测、匹配的 MCP 调用获得一次性许可；宿主审批、工具身份、预算和结果回填继续生效。内置工具按[当前策略](api.md#工具策略)单独处理，固定拒绝项保持拒绝 |
-| #91 / #93 `tools.py` / `transport.py` | 直调与懒加载共用分层权限。CLI 转发的空参数在执行入口按空对象校验。选择性提前加载只影响活动工具清单的声明。以官方 CLI 的实际调用形式核验两条路径。[实测记录](testing.md#v0130-宿主工具与额度回归) |
-| #13 `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
+| #91 / #93 `tool_snapshot.py` / `tools.py` / `transport.py` | 直调与懒加载共用分层权限。CLI 转发的空参数在执行入口按空对象校验。选择性提前加载只影响活动工具清单的声明。以官方 CLI 的实际调用形式核验两条路径。[实测记录](testing.md#v0130-宿主工具与额度回归) |
+| #13 `tool_schema.py` / `tool_snapshot.py` / `tools.py` | Gemini wire schema 和宿主原始 schema 分离，模型侧补充兼容字段不应收窄宿主可接受参数；原始参数继续由宿主执行前校验 |
 | #80 `tool_turn.py` / `tools.py` | 同轮可收窄工具清单，但剩余工具定义与权限上下文必须一致；允许已审计结果回填，已移除工具不得再交接或执行，不能在本轮重新加入 |
 | #24 `messages.py` / `media.py` | 历史图仅作哈希占位、当前轮图片才当 ACP 附件；这属于历史重放正确性，不是可以随宿主升级直接删除的兼容层 |
 | `failure_guard.py` / `telemetry.py` | 限流/配额冷却与候选 429 遥测是本地防雪崩和观测机制；`content_429_candidate` **不证明**上游 429 的根因 |
