@@ -94,6 +94,29 @@ os._exit(0)
         self.assertEqual(tracker.monitor_summary()["total_turns"], 1)
         self.assertEqual(tracker.safe_recent_turns()[0]["context_used"], None)
 
+    async def test_new_byte_breakdown_survives_restart_without_relabeling_legacy_history(self):
+        start_diagnostics(self.root)
+        self.addCleanup(stop_diagnostics)
+        tracker = TelemetryTracker()
+        tracker.restore_history(self.tag)
+        tracker._history_store.record(self.tag, "old", time.time() - 1, {
+            "prompt_bytes": 42, "replay_bytes": 42,
+        })
+        meter = tracker.start_turn(provider="p", session_key_raw="s", model="m", mode="chat", effort="low")
+        meter.set_decision(
+            reused=False, reasons=["history_rewrite"], history_relation="rewrite",
+            prompt_bytes=150, current_bytes=10, transient_wire_bytes=40, replay_bytes=100,
+        )
+        meter.request_sent = True
+        meter.finish(status="ok")
+        restored = TelemetryTracker()
+        restored.restore_history(self.tag)
+        current, old = restored.safe_turn_history()
+        keys = ("current_bytes", "transient_wire_bytes", "replay_bytes")
+        self.assertEqual([current[k] for k in keys], [10, 40, 100])
+        self.assertEqual(old["prompt_bytes"], 42)
+        self.assertTrue(all(old[k] is None for k in keys))
+
     async def test_lock_falls_back_to_memory_and_preserves_daily_usage(self):
         start_diagnostics(self.root)
         self.addCleanup(stop_diagnostics)

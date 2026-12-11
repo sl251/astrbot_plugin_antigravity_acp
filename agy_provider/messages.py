@@ -519,22 +519,17 @@ def render_transient_block(context: PromptContext, turn_index: int) -> str:
     return f"<agy_context_data>\n{body}\n</agy_context_data>"
 
 
-def attach_transient_data(
-    blocks: list[dict],
-    context: PromptContext | None,
-    turn_index: int,
-    *,
-    had_transient: bool = False,
-) -> list[dict]:
+def _transient_tag(context, turn_index, had_transient):
     if context is None or not context.structured:
+        return ""
+    if context.transient_data is None and not context.clear_transient and not had_transient:
+        return ""
+    return render_transient_block(context, turn_index)
+
+
+def _append_tag(blocks, tag):
+    if not tag:
         return blocks
-    if (
-        context.transient_data is None
-        and not context.clear_transient
-        and not had_transient
-    ):
-        return blocks
-    tag = render_transient_block(context, turn_index)
     updated = [dict(block) for block in blocks]
     for block in updated:
         if block.get("type") == "text":
@@ -543,6 +538,16 @@ def attach_transient_data(
             return updated
     updated.append({"type": "text", "text": tag})
     return updated
+
+
+def attach_transient_data(
+    blocks: list[dict],
+    context: PromptContext | None,
+    turn_index: int,
+    *,
+    had_transient: bool = False,
+) -> list[dict]:
+    return _append_tag(blocks, _transient_tag(context, turn_index, had_transient))
 
 
 @lru_cache(maxsize=32)
@@ -574,32 +579,9 @@ def neutralize_slash_commands(blocks: list[dict], *, extra_commands=()) -> list[
 
 
 def replay(messages: list[dict], budget: int) -> tuple[str, int]:
-    latest = messages[-1]["content"]
-    remaining = budget - len(latest.encode())
-    if remaining < 0:
-        raise AgyError(
-            "INPUT_LIMIT", "最新输入超过字节预算，请拆分输入；插件不会截断当前问题。"
-        )
-    if len(messages) == 1:
-        return latest, 0
-
-    # Keep complete recent turns and preserve the current input verbatim.
-    history = messages[:-1]
-    cuts = [0]
-    idx = 0
-    n = len(history)
-    while idx < n:
-        idx += 1
-        while idx < n and history[idx]["role"] == "assistant":
-            idx += 1
-        cuts.append(idx)
-    result = _bounded_history_prefix(history, cuts, remaining)
-    if result is None:
-        raise AgyError(
-            "INPUT_LIMIT", "当前输入已占满预算，无法附加历史截断标记，请缩短输入。"
-        )
-    prefix, omitted = result
-    return prefix + latest, omitted
+    """Compatibility entry point for text-only callers."""
+    blocks, omitted = prompt_blocks(messages, budget)
+    return blocks[0]["text"], omitted
 
 
 def normalized_content(value, *, assistant=False, images=False):
@@ -744,13 +726,47 @@ def _bounded_history_prefix(
     return f"{start}{omitted}{middle}{body}{end}", omitted
 
 
-def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_turns=0):
-    """Keep the current question/attachments intact. Quote tool results as data."""
-    if all(isinstance(m["content"], str) and not m.get("tool_calls")
-           and m["role"] != "tool" for m in messages) and messages[-1]["role"] == "user":
-        text, omitted = replay(messages, budget)
-        return [{"type": "text", "text": text}], omitted
+def text_bytes(blocks: list[dict]) -> int:
+    return sum(len(p["text"].encode()) for p in blocks if p["type"] == "text")
 
+
+@dataclass
+class PromptPlan:
+    """Keep the mandatory turn separate from quoted history until images are available."""
+
+    current: list[dict]
+    current_bytes: int
+    tag: str
+    transient_bytes: int
+    prefix: str = ""
+    omitted: int = 0
+    image_turns: tuple = ()
+    image_slots: int = 0
+
+    def render(self, images=None):
+        blocks = list(self.current)
+        if self.prefix:
+            if images:
+                blocks = [{"type": "text", "text": self.prefix}, *images, *blocks]
+            elif blocks and blocks[0]["type"] == "text":
+                blocks[0] = {"type": "text", "text": self.prefix + blocks[0]["text"]}
+            else:
+                blocks.insert(0, {"type": "text", "text": self.prefix})
+        return _append_tag(blocks, self.tag)
+
+
+def _history_image_label(sha):
+    return {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
+
+
+_IMAGE_LABEL_BYTES = len(_history_image_label("0" * 64)["text"].encode())
+
+
+def plan_prompt(
+    messages, budget, *, protected_tool=None, keep_recent_image_turns=0,
+    context=None, turn_index=1, had_transient=False, extra_commands=None,
+) -> PromptPlan:
+    """Reserve the exact UTF-8 cost of the current turn before fitting whole history turns."""
     current = next((i for i in reversed(range(len(messages))) if messages[i]["role"] == "user"),
                    len(messages))
     history = [_history_entry(m) for m in messages[:current]]
@@ -775,11 +791,19 @@ def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_tu
         if exchange:
             blocks.append({"type": "text", "text": _quoted("astrbot_tool_exchange", exchange)})
 
-    remaining = budget - sum(len(p["text"].encode()) for p in blocks if p["type"] == "text")
+    # All envelopes use _dump_quoted_json, so only current text needs command protection.
+    if extra_commands is not None:
+        blocks = neutralize_slash_commands(blocks, extra_commands=extra_commands)
+    tag = _transient_tag(context, turn_index, had_transient)
+    first_text = next((p["text"] for p in blocks if p["type"] == "text"), "")
+    # The history envelope, when present, always starts the first text block.
+    tag_bytes = len(tag.encode()) + (2 if tag and (history or first_text) else 0)
+    plan = PromptPlan(blocks, text_bytes(blocks), tag, tag_bytes)
+    remaining = budget - plan.current_bytes - tag_bytes
     if remaining < 0:
-        raise AgyError("INPUT_LIMIT", "当前完整输入超过历史预算。")
+        raise AgyError("INPUT_LIMIT", "当前输入及必要上下文超过字节预算，请缩短输入。")
     if not history:
-        return blocks, 0
+        return plan
 
     cuts = [0, *(i for i in range(1, len(history)) if history[i]["role"] == "user"), len(history)]
     if protected_tool is not None:
@@ -791,13 +815,11 @@ def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_tu
     result = _bounded_history_prefix(history, cuts, remaining)
     if result is None:
         raise AgyError("INPUT_LIMIT", "当前输入已占满预算，无法附加历史截断标记。")
-    prefix, omitted = result
-
-    # 裁剪先保完整文本历史；仅用剩余字节余量从新到旧补回近期历史图片及标注。
-    hist_blocks = []
-    if keep_recent_image_turns > 0:
-        user_indices = [
-            i for i in range(omitted, len(history))
+    plan.prefix, plan.omitted = result
+    plan.image_slots = (remaining - len(plan.prefix.encode())) // _IMAGE_LABEL_BYTES
+    if keep_recent_image_turns > 0 and plan.image_slots:
+        users = [
+            i for i in range(plan.omitted, len(history))
             if messages[i]["role"] == "user"
             and not (
                 i >= 2
@@ -805,36 +827,43 @@ def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_tu
                 and tool_continuation_tail(messages[i - 2 : i + 1], allow_historical=True) is not None
             )
         ]
-        slack = remaining - len(prefix.encode())
-        seen_hist = set()
-        chosen_rev = []
-        for idx in reversed(user_indices[-keep_recent_image_turns:]):
-            content = messages[idx].get("content")
-            if not isinstance(content, list):
-                continue
-            turn_parts = []
-            for part in content:
-                if not isinstance(part, dict) or part.get("type") != "image":
-                    continue
-                sha = digest(part)
-                if sha in seen_hist:
-                    continue
-                seen_hist.add(sha)
-                label = {"type": "text", "text": f"[Historical image image_sha256={sha}]"}
-                cost = len(label["text"].encode())
-                if cost > slack:
-                    continue
-                slack -= cost
-                turn_parts.append((label, dict(part)))
-            for label, img in reversed(turn_parts):
-                chosen_rev.append(img)
-                chosen_rev.append(label)
-        hist_blocks = list(reversed(chosen_rev))
+        # Select newest turns first, preserving the order of attachments inside a turn.
+        plan.image_turns = tuple(
+            messages[i]["content"] for i in reversed(users[-keep_recent_image_turns:])
+            if isinstance(messages[i]["content"], list)
+        )
+    return plan
 
-    if hist_blocks:
-        blocks = [{"type": "text", "text": prefix}, *hist_blocks, *blocks]
-    elif blocks and blocks[0]["type"] == "text":
-        blocks[0] = {"type": "text", "text": prefix + blocks[0]["text"]}
-    else:
-        blocks.insert(0, {"type": "text", "text": prefix})
-    return blocks, omitted
+
+def history_image_blocks(plan: PromptPlan, loaded=None):
+    """Return validated images with labels in chronological order, bounded by text slack."""
+    seen = set()
+    turns = []
+    for content in plan.image_turns:
+        pairs = []
+        for part in content:
+            if len(seen) >= plan.image_slots:
+                break
+            if part["type"] == "image":
+                image = part
+                sha = digest(part)
+            elif part["type"] == "historical_image" and loaded:
+                sha = part["image_sha256"]
+                image = loaded.get(sha)
+                if image is None:
+                    continue
+            else:
+                continue
+            if sha not in seen:
+                seen.add(sha)
+                pairs.extend((_history_image_label(sha), dict(image)))
+        turns.append(pairs)
+    return [block for pairs in reversed(turns) for block in pairs]
+
+
+def prompt_blocks(messages, budget, *, protected_tool=None, keep_recent_image_turns=0):
+    """Build unmodified prompt blocks for direct callers without CLI command metadata."""
+    plan = plan_prompt(
+        messages, budget, protected_tool=protected_tool, keep_recent_image_turns=keep_recent_image_turns,
+    )
+    return plan.render(history_image_blocks(plan)), plan.omitted

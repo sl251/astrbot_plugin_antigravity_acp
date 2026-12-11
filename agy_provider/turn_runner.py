@@ -13,10 +13,10 @@ from .messages import (
     ConversationInput,
     PromptContext,
     ToolContinuationTail,
-    attach_transient_data,
     digest,
-    neutralize_slash_commands,
-    prompt_blocks,
+    history_image_blocks,
+    plan_prompt,
+    text_bytes,
     tool_continuation_tail,
 )
 from .session_policy import (
@@ -86,7 +86,6 @@ class TurnExecutionState:
     turn_index: int = 0
     sent_start: int = 0
     omitted: int = 0
-    replay_bytes: int = 0
     decision: ReuseDecision | None = None
     context: PromptContext | None = None
     client: AcpClient | None = None
@@ -192,31 +191,26 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         history_relation=state.decision.history_relation,
     )
     state.context = state.request.prompt_context
-    if state.decision.reuse:
-        state.turn_index = session.turn_counter + 1
-        state.sent_start = len(state.request.messages) - 1
-        state.prompt, state.omitted = prompt_blocks(
-            state.request.messages[-1:], runtime.settings.history_bytes
-        )
-        state.replay_bytes = 0
-    else:
-        state.turn_index = 1
-        protected = (
-            state.protected_tail.tool_index
-            if state.protected_tail and (state.late_tool_result or state.finalizing)
-            else None
-        )
-        state.prompt, state.omitted = prompt_blocks(
-            state.request.messages, runtime.settings.history_bytes,
-            protected_tool=protected,
+    reuse = state.decision.reuse
+    state.turn_index = session.turn_counter + 1 if reuse else 1
+    protected = (
+        state.protected_tail.tool_index
+        if state.protected_tail and (state.late_tool_result or state.finalizing)
+        else None
+    )
+    messages = state.request.messages[-1:] if reuse else state.request.messages
+    budget = runtime.settings.history_bytes
+
+    def prepare(commands):
+        return plan_prompt(
+            messages, budget, protected_tool=protected,
             keep_recent_image_turns=runtime.settings.keep_recent_image_turns,
+            context=state.context, turn_index=state.turn_index,
+            had_transient=reuse and session.had_transient, extra_commands=commands,
         )
-        state.sent_start = state.omitted
-        state.replay_bytes = sum(
-            len(block.get("text", "").encode())
-            for block in state.prompt
-            if block.get("type") == "text"
-        )
+
+    plan = prepare(getattr(session.client, "available_commands", ()) if reuse else ())
+    if not reuse:
         system_for_home = (
             (
                 f"{state.context.stable_system}\n\n{TRANSIENT_SYSTEM_NOTICE}"
@@ -246,37 +240,29 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         session.had_transient = False
 
     assert session.client
-    if any(
-        p.get("type") == "image" for p in state.prompt
-    ) and not image_capability(session.client.capabilities):
-        if not state.decision.reuse and runtime.settings.keep_recent_image_turns > 0:
-            protected = (
-                state.protected_tail.tool_index
-                if state.protected_tail and (state.late_tool_result or state.finalizing)
-                else None
-            )
-            fallback_prompt, fallback_omitted = prompt_blocks(
-                state.request.messages,
-                runtime.settings.history_bytes,
-                protected_tool=protected,
-                keep_recent_image_turns=0,
-            )
-            if any(p.get("type") == "image" for p in fallback_prompt):
-                raise AgyError(
-                    "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
-                )
-            state.prompt = fallback_prompt
-            state.omitted = fallback_omitted
-            state.sent_start = state.omitted
-            state.replay_bytes = sum(
-                len(block.get("text", "").encode())
-                for block in state.prompt
-                if block.get("type") == "text"
-            )
-        else:
-            raise AgyError(
-                "IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。"
-            )
+    if not reuse and any(p["type"] == "text" and "/" in p["text"] for p in plan.current):
+        await session.client.wait_for_available_commands()
+        if runtime.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        commands = getattr(session.client, "available_commands", ())
+        if commands:
+            # Late command metadata can expand the current text. Repack from the original
+            # messages rather than truncating an already quoted turn.
+            plan = prepare(commands)
+
+    images = []
+    current_has_image = any(p["type"] == "image" for p in plan.current)
+    if current_has_image or plan.image_turns:
+        if image_capability(getattr(session.client, "capabilities", {})):
+            images = history_image_blocks(plan)
+        elif current_has_image:
+            raise AgyError("IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。")
+    state.prompt = plan.render(images)
+    prompt_bytes = text_bytes(state.prompt)
+    if prompt_bytes > budget:
+        raise AgyError("INPUT_LIMIT", "最终发送文本超过字节预算，请缩短输入。")
+    state.omitted = plan.omitted
+    state.sent_start = len(state.request.messages) - 1 if reuse else state.omitted
 
     state.local_meter.mode = "tools" if session.broker is not None else "chat"
 
@@ -285,33 +271,14 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
     selection = getattr(session.client, "model_selection", None)
     if selection is not None:
         state.local_meter.effort = selection.effective_effort
-    state.prompt = attach_transient_data(
-        state.prompt,
-        state.context,
-        state.turn_index,
-        had_transient=session.had_transient,
-    )
-    if not state.decision.reuse and any(
-        block["type"] == "text" and "/" in block["text"] for block in state.prompt
-    ):
-        assert session.client
-        await session.client.wait_for_available_commands()
-        if runtime.stopped:
-            raise AgyError("CLOSED", "插件已停用。")
-    state.prompt = neutralize_slash_commands(
-        state.prompt, extra_commands=getattr(session.client, "available_commands", ())
-    )
-    prompt_bytes = sum(
-        len(block.get("text", "").encode())
-        for block in state.prompt
-        if block.get("type") == "text"
-    )
     state.local_meter.set_decision(
         reused=state.decision.reuse,
         reasons=state.decision.reasons,
         history_relation=state.decision.history_relation,
         prompt_bytes=prompt_bytes,
-        replay_bytes=state.replay_bytes,
+        current_bytes=plan.current_bytes,
+        transient_wire_bytes=plan.transient_bytes,
+        replay_bytes=prompt_bytes - plan.current_bytes - plan.transient_bytes,
         omitted_messages=state.omitted,
         native_session_id=getattr(session.client, "session_id", None),
     )

@@ -190,9 +190,13 @@ def _history_stats(record: dict) -> dict:
     cache = record.get("cache_fields_present")
     counts = {}
     for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes",
-                "replay_bytes", "omitted_messages"):
+                "replay_bytes", "current_bytes", "transient_wire_bytes", "omitted_messages"):
         value = record.get(key)
         counts[key] = value if type(value) is int and 0 <= value < 2**53 else None
+    # Legacy rows included the current message in replay_bytes. It cannot be
+    # recovered from a settled aggregate, so keep their breakdown unknown.
+    if counts["current_bytes"] is None:
+        counts["replay_bytes"] = None
     return {
         "model": safe_model_id(record.get("model")) or "",
         "negotiated_model": safe_model_id(record.get("negotiated_model")),
@@ -315,7 +319,9 @@ class TurnMeter:
         self.primary_reason: str | None = None
         self.history_relation: str = "unknown"
         self.prompt_bytes: int = 0
-        self.replay_bytes: int = 0
+        self.replay_bytes: int | None = None
+        self.current_bytes: int | None = None
+        self.transient_wire_bytes: int | None = None
         self.system_bytes: int = max(0, int(system_bytes))
         self.transient_bytes: int = max(0, int(transient_bytes))
         self.tool_schema_bytes: int = max(0, int(tool_schema_bytes))
@@ -401,7 +407,9 @@ class TurnMeter:
         reasons: list[str],
         history_relation: str,
         prompt_bytes: int = 0,
-        replay_bytes: int = 0,
+        replay_bytes: int | None = None,
+        current_bytes: int | None = None,
+        transient_wire_bytes: int | None = None,
         omitted_messages: int = 0,
         native_session_id: str | None = None,
     ) -> None:
@@ -414,7 +422,9 @@ class TurnMeter:
             else "unknown"
         )
         self.prompt_bytes = max(0, int(prompt_bytes))
-        self.replay_bytes = max(0, int(replay_bytes))
+        self.replay_bytes = _valid_nonneg_int(replay_bytes)
+        self.current_bytes = _valid_nonneg_int(current_bytes)
+        self.transient_wire_bytes = _valid_nonneg_int(transient_wire_bytes)
         self.omitted_messages = max(0, int(omitted_messages))
         if native_session_id:
             self.native_session_tag = self._tracker.opaque_tag(native_session_id)
@@ -522,6 +532,8 @@ class TurnMeter:
             "history_relation": self.history_relation,
             "prompt_bytes": self.prompt_bytes,
             "replay_bytes": self.replay_bytes,
+            "current_bytes": self.current_bytes,
+            "transient_wire_bytes": self.transient_wire_bytes,
             "system_bytes": self.system_bytes,
             "transient_bytes": self.transient_bytes,
             "tool_schema_bytes": self.tool_schema_bytes,
@@ -694,7 +706,7 @@ class TelemetryTracker:
             }
             if record.get("historical"):
                 row["historical"] = True
-            for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes", "replay_bytes", "omitted_messages"):
+            for key in ("elapsed_ms", "input_other", "input_cached", "output", "prompt_bytes", "replay_bytes", "current_bytes", "transient_wire_bytes", "omitted_messages"):
                 row[key] = _valid_nonneg_int(record.get(key))
             candidate = record.get("content_429_candidate")
             row["content_429_candidate"] = None

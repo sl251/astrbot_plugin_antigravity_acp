@@ -498,6 +498,63 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_record["prompt_bytes"], len(first.encode()))
         self.assertEqual(second_record["prompt_bytes"], len(second.encode()))
 
+    async def test_wire_budget_and_byte_breakdown_on_rebuild_and_reuse(self):
+        settings = Settings(auth_bridge=False, history_bytes=4096, session_reuse_mode="structured")
+        runtime = Runtime(settings, self.root / "budget")
+        self.addAsyncCleanup(runtime.close)
+        with (
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}),
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
+            patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "slash-commands-late"]),
+        ):
+            first = normalize([], "hello", "sys", [], 4096)
+            answer, _ = await self._run_turn(runtime, first)
+            record = runtime.telemetry.history[-1]
+            self.assertEqual((record["current_bytes"], record["replay_bytes"], record["transient_wire_bytes"]), (5, 0, 0))
+            history = [*first.messages, {"role": "assistant", "content": answer}]
+            # Includes one dynamically announced slash command. The original question
+            # fits; three bytes of command protection must also fit, even on reuse.
+            question = "/Review.Topic " + "x" * (4096 - len("/Review.Topic ") - 3)
+            req = normalize(history, question, "sys", [], 4096)
+            answer, _ = await self._run_turn(runtime, req)
+            self.assertTrue(runtime.telemetry.history[-1]["reused"])
+            self.assertEqual(runtime.telemetry.history[-1]["current_bytes"], 4096)
+            too_long = normalize([*req.messages, {"role": "assistant", "content": answer}],
+                                 question + "x", "sys", [], 4096)
+            with self.assertRaises(AgyError) as rejected:
+                await self._run_turn(runtime, too_long)
+            self.assertEqual(rejected.exception.code, "INPUT_LIMIT")
+            with self.assertRaises(AgyError) as rejected:
+                await self._run_turn(runtime, normalize([], question + "x", "sys", [], 4096), key="late")
+            self.assertEqual(rejected.exception.code, "INPUT_LIMIT")
+
+            transient = "临时/plan " * 24
+            parts = {"version": 1, "source": "rag", "stable_system": "sys",
+                     "transient_data": transient, "source_revision": "r1"}
+
+            def structured(history, prompt):
+                return normalize(history, prompt, "sys\n\n" + transient, [], 4096,
+                                 trusted_parts=parts, reuse_mode="structured")
+
+            older = [{"role": "user", "content": "x" * 3400}, {"role": "assistant", "content": "ok"}]
+            await self._run_turn(runtime, structured(older + history, "/plan 继续"), key="structured")
+            row = runtime.telemetry.safe_recent_turns(1)[0]
+            self.assertEqual(row["omitted_messages"], 2)
+            self.assertGreater(row["transient_wire_bytes"], len(transient.encode()))
+            self.assertEqual(row["current_bytes"], len("/\u200bplan 继续".encode()))
+            with self.assertRaises(AgyError) as rejected:
+                await self._run_turn(runtime, structured([], "x" * 4000), key="too-large")
+            self.assertEqual(rejected.exception.code, "INPUT_LIMIT")
+
+        prompts = [e["texts"] for e in _read_cli_log(self.log_path) if e["event"] == "prompt"]
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(len(prompts[1][0].encode()), 4096)
+        text = prompts[2][0]
+        self.assertIn("hello", text)
+        self.assertEqual(row["replay_bytes"], len(text.split("/\u200bplan")[0].encode()))
+        self.assertEqual(len(text.encode()), sum(row[k] for k in ("current_bytes", "replay_bytes", "transient_wire_bytes")))
+        self.assertLessEqual(len(text.encode()), 4096)
+
     async def test_real_system_change_forces_rebuild_and_records_reason(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
         runtime = Runtime(settings, self.root / "rt-sys")
