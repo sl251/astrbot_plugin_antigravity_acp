@@ -21,7 +21,7 @@ flowchart LR
 ## 会话、历史与防重放
 
 - [sessions.py](../agy_provider/sessions.py) 管理会话池、租约、CLI 启动、模型目录和回收。宿主入口按 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。
-- 普通 `session/new` 握手可更新模型目录。缓存有效期 300 秒，校验 CLI 身份和失效代次。并发查询共享一次探测，最后一名等待者离开后取消未完成的探测。探测只能使用空位，池满时可返回 `BUSY`。新聊天在探测运行或清理期间等待释放空位，遵守既有的排队上限和超时。
+- 普通 `session/new` 握手可更新模型目录。缓存有效期 300 秒，校验 CLI 身份和失效代次。并发查询共享一次探测，最后一名等待者离开后取消未完成的探测。探测只能使用空位，池满时可返回 `BUSY`。探测占用最后一个并发名额时，聊天优先，查询可收到 `BUSY`。新聊天在探测清理期间等待释放空位，遵守既有的排队上限和超时。聊天握手刷新目录后会直接唤醒等待中的查询。
 - [turn_runner.py](../agy_provider/turn_runner.py) 用 `TurnExecutionState` 集中保存单轮执行状态，分阶段完成恢复校验（`validate_recovery_gate`）、EMPTY 去重（`check_empty_dedupe`）、提示词准备（`prepare_turn_prompt`）、终态提交（`finalize_turn_done`）和退出结算（`settle_turn_exit`）。`Runtime.stream()` 同步构造延迟 `TurnHooks` 工厂并直接返回 `run_stream_turn()` 原生异步生成器，保留 `athrow()`/`aclose()` 等价语义，并在关闭事件源与结算退出后释放租约。会话复用策略仍由 [session_policy.py](../agy_provider/session_policy.py) 提供：`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
 - [messages.py](../agy_provider/messages.py) 将当前输入与有界历史分开。确认的 `_no_save` 临时文本照常发送，只从预期回放排除。宿主序列化丢标记时，仅在原始附加内容全为文本且位置、顺序和内容吻合时恢复。默认 `strict`，`structured` 只接受验证过的 `agy_context_parts`。模型、档位、稳定 system、工具指纹或历史变化均可能重建。历史图片统一以规范哈希参与会话复用。
 - `plan_prompt()` 按最终文本块的 UTF-8 字节预留必需内容，计入斜杠命令转义、结构化临时块及分隔符。新 CLI 宣告动态命令后按需重新规划，发送前复核总量。超限时按整轮裁掉最早历史，必需内容超限则报 `INPUT_LIMIT`。
