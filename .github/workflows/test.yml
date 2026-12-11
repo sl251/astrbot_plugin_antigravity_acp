@@ -84,3 +84,27 @@ jobs:
         env:
           AGY_HOST_RUNNER_SOURCE: ${{ github.workspace }}/.host-contract/astrbot/astrbot/core/agent/runners/tool_loop_agent_runner.py
         run: python -m tests.host_runner_contract
+
+  astrbot-430-contract:
+    name: AstrBot v4.30.0 runner, routing and templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: AstrBotDevs/AstrBot
+          ref: b6dfe22bc16042b224f9ca7ea953f822ac949340
+          path: .host-contract/astrbot430
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            astrbot/core/agent/runners/tool_loop_agent_runner.py
+            astrbot/core/provider/manager.py
+            astrbot/core/astr_agent_runtime/main_agent/computer_use.py
+            astrbot/core/astr_agent_runtime/main_agent/persona.py
+            astrbot/core/astr_agent_runtime/tools/computer_tools/util.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require real 4.30.0 source checks
+        run: python -m tests.host_runner_contract --astrbot-430 .host-contract/astrbot430
