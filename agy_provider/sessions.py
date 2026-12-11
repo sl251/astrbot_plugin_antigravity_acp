@@ -290,7 +290,9 @@ class Runtime:
         self.reservations[key] = old_key
         return True
 
-    async def _reserve(self, key: str, deadline: float, temporary=False) -> Session:
+    async def _reserve(
+        self, key: str, deadline: float, temporary=False, *, allow_eviction: bool = True,
+    ) -> Session:
         owner = object()
         async with self.pool:
             try:
@@ -312,6 +314,8 @@ class Runtime:
                         slot_ready = claimed and self.reservations[key] is None
                         if slot_ready or held < self.settings.max_sessions:
                             session = self.sessions[key] = Session(used_at=self.clock())
+                        elif not allow_eviction:
+                            raise AgyError("BUSY", "AGY 会话池已满，暂时无法刷新模型目录，请稍后再试。")
                         elif not claimed:
                             if self.callers < self.settings.max_pending and self._claim_retiring_slot(key):
                                 self.reservation_owners[key] = owner
@@ -349,14 +353,16 @@ class Runtime:
             await cleanup
 
     @asynccontextmanager
-    async def lease(self, key: str, temporary: bool, *, deadline: float | None = None):
+    async def lease(
+        self, key: str, temporary: bool, *, deadline: float | None = None, **reserve_options,
+    ):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         try:
             async with asyncio.timeout_at(deadline):
-                session = await self._reserve(key, deadline, temporary)
+                session = await self._reserve(key, deadline, temporary, **reserve_options)
                 # 获得租约后、首次让出事件循环前标记，目录探测和匿名请求均不可管理。
                 session.temporary = temporary
         except TimeoutError:
@@ -387,6 +393,7 @@ class Runtime:
         *,
         allow_builtins: bool = False,
     ) -> dict:
+        start_epoch = self.model_epoch
         # 先使旧句柄和本代结算失效，再等待旧 client 清理。
         session.generation = secrets.token_hex(16)
         session.settling_meter = None
@@ -460,6 +467,10 @@ class Runtime:
             session.allow_builtins = bool(allow_builtins)
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
+            # 普通聊天的 session/new 已包含目录，避免再分配临时 CLI。
+            # 登录切换期间启动的会话不能为新账号填充缓存。
+            if not session.temporary and info.identity is not None and start_epoch == self.model_epoch:
+                self._remember_models(catalog(result), info.identity)
             return result
         except BaseException:
             await session.close_unlocked()
@@ -471,27 +482,35 @@ class Runtime:
         self.model_cache_time = 0.0
         self.model_cache_identity = None
 
+    def _remember_models(self, models: list[str], identity: tuple) -> None:
+        self.model_cache = models
+        self.model_cache_identity = identity
+        self.model_cache_time = time.monotonic()
+
+    def _cached_models(self) -> list[str] | None:
+        if not self.model_cache:
+            return None
+        if (self.model_cache_identity is None
+                or configured_binary_identity(self.settings) != self.model_cache_identity
+                or time.monotonic() - self.model_cache_time >= 300):
+            self.model_cache = []
+            self.model_cache_identity = None
+            return None
+        return list(self.model_cache)
+
     async def get_models(self) -> list[str]:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
         # 创建和发布在途任务之间没有挂起点。queue_timeout 仅约束租约排队阶段，不截断启动握手。
-        identity = configured_binary_identity(self.settings)
-        if (
-            identity is not None
-            and identity == self.model_cache_identity
-            and self.model_cache
-            and time.monotonic() - self.model_cache_time < 300
-        ):
-            return list(self.model_cache)
-        if identity != self.model_cache_identity:
-            self.model_cache = []
-            self.model_cache_identity = None
+        if cached := self._cached_models():
+            return cached
+        epoch = self.model_epoch
         if self.model_refresh is None:
             BACKGROUND_RUNTIMES.add(self)
             acquired = asyncio.Event()
             self.model_refresh_acquired = acquired
             self.model_refresh = asyncio.create_task(
-                self._refresh_models(acquired, self.model_epoch)
+                self._refresh_models(acquired, epoch)
             )
             self.model_refresh.add_done_callback(self._models_done)
         refresh_task = self.model_refresh
@@ -509,7 +528,14 @@ class Runtime:
             finally:
                 wait_acquired.cancel()
                 await asyncio.gather(wait_acquired, return_exceptions=True)
-        models, result_identity, result_epoch = await asyncio.shield(refresh_task)
+        try:
+            models, result_identity, result_epoch = await asyncio.shield(refresh_task)
+        except AgyError as exc:
+            # 等待并发槽期间，最后一个聊天会话可能刚好填满会话池并带回目录。
+            if exc.code == "BUSY" and not self.stopped and epoch == self.model_epoch:
+                if cached := self._cached_models():
+                    return cached
+            raise
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
         if result_epoch != self.model_epoch:
@@ -540,10 +566,14 @@ class Runtime:
         acquired: asyncio.Event | None = None,
         epoch: int | None = None,
     ):
-        async with self.lease(uuid.uuid4().hex, temporary=True) as session:
+        async with self.lease(uuid.uuid4().hex, temporary=True, allow_eviction=False) as session:
             if acquired is not None:
                 acquired.set()
             start_epoch = self.model_epoch if epoch is None else epoch
+            if start_epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if cached := self._cached_models():
+                return cached, self.model_cache_identity, start_epoch
             result = await self.open(session, "")
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
@@ -556,9 +586,7 @@ class Runtime:
         if start_epoch != self.model_epoch:
             raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
         if identity is not None:
-            self.model_cache = models
-            self.model_cache_identity = identity
-            self.model_cache_time = time.monotonic()
+            self._remember_models(models, identity)
         return models, identity, start_epoch
 
     def stream(

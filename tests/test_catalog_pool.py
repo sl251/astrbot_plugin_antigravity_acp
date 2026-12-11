@@ -1,0 +1,162 @@
+"""Catalog probes must not evict chat sessions or republish a stale login."""
+
+import asyncio
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from tests import astrbot_stub  # noqa: F401 -- offline host logger
+
+from agy_provider.config import Settings
+from agy_provider.errors import AgyError
+from agy_provider.messages import normalize
+from agy_provider.process import LaunchInfo
+from agy_provider.sessions import Runtime, Session
+
+
+class CatalogPoolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.identity = self.enterContext(
+            patch("agy_provider.sessions.configured_binary_identity", return_value=("fixture",))
+        )
+        self.enterContext(patch(
+            "agy_provider.sessions.discover",
+            return_value=LaunchInfo("fake", "1.5.27", False, identity=self.identity.return_value),
+        ))
+        self.launch = self.enterContext(patch(
+            "agy_provider.sessions.launch_args",
+            return_value=[sys.executable, str(Path(__file__).with_name("fake_cli.py")), "echo"],
+        ))
+
+    def runtime(self, **settings):
+        runtime = Runtime(Settings(auth_bridge=False, **settings), self.root)
+        self.addAsyncCleanup(runtime.close)
+        return runtime
+
+    async def test_default_pool_shares_chat_catalog_and_preserves_native_reuse(self):
+        runtime = self.runtime()
+
+        async def chat(key, history=None):
+            request = normalize(history, "question", "", [], runtime.settings.history_bytes)
+            async for event in runtime.stream(request, key, "gemini-test", "default"):
+                if event.kind == "done":
+                    answer = event.text
+            return request.messages + [{"role": "assistant", "content": answer}]
+
+        first = await chat("oldest")
+        for key in ("second", "third", "fourth"):
+            await chat(key)
+        clients = {key: s.client for key, s in runtime.sessions.items()}
+        self.assertEqual(len(clients), runtime.settings.max_sessions)
+        names = await runtime.get_models()
+        self.assertEqual(names, ["gemini-test", "opaque-id"])
+        names.clear()
+        self.assertEqual(await runtime.get_models(), ["gemini-test", "opaque-id"])
+        self.assertEqual(self.launch.call_count, 4)
+        self.assertEqual({k: s.client for k, s in runtime.sessions.items()}, clients)
+        self.assertIsNone(runtime.telemetry.peek_tombstone("oldest"))
+        await chat("oldest", first)
+        self.assertTrue(runtime.telemetry.history[-1]["reused"])
+        self.assertEqual(self.launch.call_count, 4)
+
+    async def test_full_pool_refuses_expired_invalidated_and_replaced_catalogs(self):
+        for reason in ("expired", "changed", "login"):
+            with self.subTest(reason=reason):
+                runtime = self.runtime(max_sessions=1, max_concurrent=1)
+                self.identity.return_value = ("fixture",)
+                self.launch.reset_mock()
+                async with runtime.lease("kept", temporary=False) as session:
+                    await runtime.open(session, "")
+                client = session.client
+                self.assertTrue(runtime.model_cache)
+                if reason == "expired":
+                    runtime.model_cache_time -= 301
+                elif reason == "changed":
+                    self.identity.return_value = ("new",)
+                else:
+                    runtime.invalidate_model_cache()
+                with self.assertRaises(AgyError) as caught:
+                    await runtime.get_models()
+                self.assertEqual(caught.exception.code, "BUSY")
+                self.assertIn("模型目录", caught.exception.public_message)
+                self.assertIs(runtime.sessions["kept"].client, client)
+                self.assertTrue(client.alive)
+                self.assertEqual(runtime.active_leases, 0)
+                self.assertFalse(runtime.reservations)
+                self.assertFalse(runtime.retiring)
+                self.assertEqual(self.launch.call_count, 1)
+
+    async def test_anonymous_request_can_still_evict(self):
+        runtime = self.runtime(max_sessions=1, max_concurrent=1)
+        runtime.sessions["kept"] = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        async with runtime.lease("anonymous", temporary=True):
+            self.assertEqual(runtime.telemetry.peek_tombstone("kept"), "pool_evicted")
+
+    async def test_login_change_during_chat_handshake_does_not_seed_cache(self):
+        runtime = self.runtime(max_sessions=1, max_concurrent=1)
+
+        async def old_catalog(*args):
+            runtime.invalidate_model_cache()
+            return {"models": {"availableModels": [{"modelId": "gemini-old"}]}}
+
+        with patch("agy_provider.sessions.AcpClient.new_session", side_effect=old_catalog):
+            async with runtime.lease("old", temporary=False) as session:
+                await runtime.open(session, "")
+        self.assertFalse(runtime.model_cache)
+        with self.assertRaises(AgyError) as caught:
+            await runtime.get_models()
+        self.assertEqual(caught.exception.code, "BUSY")
+        self.assertIn("old", runtime.sessions)
+
+    async def test_queued_probe_reuses_catalog_published_while_waiting(self):
+        for size in (1, 2):
+            with self.subTest(max_sessions=size):
+                runtime = self.runtime(max_sessions=size, max_concurrent=1)
+                self.launch.reset_mock()
+                async with runtime.lease("starting", temporary=False) as session:
+                    queued = asyncio.create_task(runtime.get_models())
+                    async with asyncio.timeout(2):
+                        while not runtime.callers:
+                            await asyncio.sleep(0)
+                    await runtime.open(session, "")
+                self.assertEqual(await queued, ["gemini-test", "opaque-id"])
+                self.assertEqual(self.launch.call_count, 1)
+                self.assertIs(runtime.sessions["starting"], session)
+                self.assertEqual(runtime.callers, 0)
+                self.assertEqual(runtime.active_leases, 0)
+
+    async def test_shared_probe_survives_waiter_cancel_and_preserves_chat(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=1)
+        chat = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        runtime.sessions["chat"] = chat
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def open_probe(session, system):
+            self.assertTrue(session.temporary)
+            session.cli_identity = self.identity.return_value
+            started.set()
+            await finish.wait()
+            return {"models": {"availableModels": [{"modelId": "gemini-catalog"}]}}
+
+        with patch.object(runtime, "open", side_effect=open_probe) as opened:
+            first = asyncio.create_task(runtime.get_models())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                other = asyncio.create_task(runtime.get_models())
+                await asyncio.sleep(0)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                self.assertEqual(runtime.active_leases, 1)
+                self.assertEqual(len(runtime.sessions), 2)
+            finally:
+                finish.set()
+            self.assertEqual(await other, ["gemini-catalog"])
+            opened.assert_awaited_once()
+            self.assertEqual(runtime.sessions, {"chat": chat})
+            self.assertFalse(runtime.retiring)
+            self.assertEqual(runtime.active_leases, 0)
