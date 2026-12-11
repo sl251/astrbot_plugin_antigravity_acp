@@ -123,11 +123,49 @@ class CatalogPoolTests(unittest.IsolatedAsyncioTestCase):
                         while not runtime.callers:
                             await asyncio.sleep(0)
                     await runtime.open(session, "")
-                self.assertEqual(await queued, ["gemini-test", "opaque-id"])
+                    # A long reply still holds the sole concurrent lease.
+                    self.assertEqual(await asyncio.wait_for(queued, 2), ["gemini-test", "opaque-id"])
+                    self.assertEqual(runtime.active_leases, 1)
                 self.assertEqual(self.launch.call_count, 1)
                 self.assertIs(runtime.sessions["starting"], session)
                 self.assertEqual(runtime.callers, 0)
                 self.assertEqual(runtime.active_leases, 0)
+
+    async def test_queued_lookup_rechecks_login_and_cli_after_chat_publishes(self):
+        for change in ("login", "cli"):
+            with self.subTest(change=change):
+                runtime = self.runtime(max_sessions=2, max_concurrent=1)
+                self.identity.return_value = ("fixture",)
+                async with runtime.lease("chat", temporary=False) as session:
+                    lookup = asyncio.create_task(runtime.get_models())
+                    async with asyncio.timeout(2):
+                        while not runtime.callers:
+                            await asyncio.sleep(0)
+                    await runtime.open(session, "")
+                    if change == "login":
+                        runtime.invalidate_model_cache()
+                    else:
+                        self.identity.return_value = ("replacement",)
+                    with self.assertRaises(AgyError) as caught:
+                        await asyncio.wait_for(lookup, 2)
+                    self.assertEqual(caught.exception.code, "MODEL" if change == "login" else "CLI_CHANGED")
+
+    async def test_shutdown_still_cancels_probe_callers(self):
+        runtime = self.runtime()
+        started = asyncio.Event()
+
+        async def slow_probe(session, system):
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(runtime, "open", side_effect=slow_probe):
+            lookup = asyncio.create_task(runtime.get_models())
+            await asyncio.wait_for(started.wait(), 2)
+            await runtime.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await lookup
+            self.assertFalse(runtime.sessions)
+            self.assertEqual(runtime.active_leases, 0)
 
     async def test_shared_probe_survives_waiter_cancel_and_preserves_chat(self):
         runtime = self.runtime(max_sessions=2, max_concurrent=1)
@@ -257,3 +295,65 @@ class CatalogPoolTests(unittest.IsolatedAsyncioTestCase):
                         unwind.set()
                         closed.set()
                         await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def test_warm_chat_preempts_a_slow_probe_without_cancelling_its_callers(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=1)
+        kept = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        runtime.sessions["kept"] = kept
+        started, stopping, release = (asyncio.Event() for _ in range(3))
+
+        async def slow_probe(session, system):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopping.set()
+                await release.wait()
+
+        async def resume_chat():
+            async with runtime.lease("kept", temporary=False) as session:
+                self.assertIs(session, kept)
+                self.assertEqual(runtime.active_leases, 1)
+
+        with patch.object(runtime, "open", side_effect=slow_probe):
+            lookups = [asyncio.create_task(runtime.get_models()) for _ in range(2)]
+            await asyncio.wait_for(started.wait(), 2)
+            chat = asyncio.create_task(resume_chat())
+            try:
+                await asyncio.wait_for(stopping.wait(), 2)
+                self.assertFalse(chat.done())
+                self.assertEqual(runtime.active_leases, 1)
+                release.set()
+                await asyncio.wait_for(chat, 2)
+                for lookup in lookups:
+                    with self.assertRaises(AgyError) as error:
+                        await lookup
+                    self.assertEqual(error.exception.code, "BUSY")
+                self.assertEqual(runtime.sessions, {"kept": kept})
+                kept.client.close.assert_not_awaited()
+            finally:
+                release.set()
+                for task in (*lookups, chat):
+                    task.cancel()
+                await asyncio.gather(*lookups, chat, return_exceptions=True)
+
+    async def test_last_waiter_cancel_and_slot_release_in_same_tick_skip_open(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=1)
+        runtime.active_leases = 1
+        with patch.object(runtime, "open") as opened:
+            lookup = asyncio.create_task(runtime.get_models())
+            async with asyncio.timeout(2):
+                while not runtime.callers:
+                    await asyncio.sleep(0)
+                async with runtime.pool:
+                    # Schedule cancellation before granting the queued probe a slot.
+                    lookup.cancel()
+                    runtime.active_leases = 0
+                    runtime.pool.notify_all()
+                with self.assertRaises(asyncio.CancelledError):
+                    await lookup
+                while runtime.model_refresh is not None:
+                    await asyncio.sleep(0)
+            opened.assert_not_awaited()
+            self.assertFalse(runtime.sessions)
+            self.assertEqual(runtime.callers, 0)

@@ -168,7 +168,7 @@ class Runtime:
         self.stopped = False
         self.info_lock = asyncio.Lock()
         self.model_refresh = None
-        self.model_refresh_acquired = None
+        self.model_published = None
         self.model_refresh_waiters = 0
         self.model_epoch = 0
         self.model_cache: list[str] = []
@@ -309,12 +309,16 @@ class Runtime:
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError
                     claimed = self.reservation_owners.get(key) is owner
-                    if (self.active_leases >= self.settings.max_concurrent
-                            or key in self.retiring or (not claimed and key in self.reservations)):
+                    saturated = self.active_leases >= self.settings.max_concurrent
+                    session = self.sessions.get(key)
+                    if (saturated or key in self.retiring or (not claimed and key in self.reservations)):
                         with self.waiting():
+                            # 只有探测占满并发槽时才让出，聊天仍须等待原租约正常释放。
+                            if (saturated and allow_eviction and (session is None or not session.busy)
+                                    and any(s.catalog_probe for s in self.sessions.values())):
+                                self._cancel_model_refresh()
                             await self.pool.wait()
                         continue
-                    session = self.sessions.get(key)
                     if session is None:
                         held = len(self.sessions) + len(self.retiring)
                         held += sum(victim is None for victim in self.reservations.values())
@@ -497,6 +501,8 @@ class Runtime:
         self.model_cache = models
         self.model_cache_identity = identity
         self.model_cache_time = time.monotonic()
+        if self.model_published is not None and not self.model_published.done():
+            self.model_published.set_result(None)
 
     def _cached_models(self) -> list[str] | None:
         if not self.model_cache:
@@ -509,75 +515,62 @@ class Runtime:
             return None
         return list(self.model_cache)
 
+    def _cancel_model_refresh(self):
+        task = self.model_refresh
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+
     async def get_models(self) -> list[str]:
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
-        # 创建和发布在途任务之间没有挂起点。queue_timeout 仅约束租约排队阶段，不截断启动握手。
         if cached := self._cached_models():
             return cached
         epoch = self.model_epoch
         if self.model_refresh is None:
             BACKGROUND_RUNTIMES.add(self)
-            acquired = asyncio.Event()
-            self.model_refresh_acquired = acquired
-            self.model_refresh = asyncio.create_task(
-                self._refresh_models(acquired, epoch)
-            )
+            self.model_published = asyncio.get_running_loop().create_future()
+            self.model_refresh = asyncio.create_task(self._refresh_models(epoch))
             self.model_refresh.add_done_callback(self._models_done)
         refresh_task = self.model_refresh
         if refresh_task.cancelling():
             raise AgyError("BUSY", "模型目录探测正在结束，请稍后重试。")
         self.model_refresh_waiters += 1
         try:
-            return await self._wait_for_models(refresh_task, self.model_refresh_acquired, epoch)
+            # 排队截止时间由共享 lease 管理。聊天握手先给出目录时无需再等正文或探测收尾。
+            # wait 不向共享任务传播调用者取消，也无需另建、回收每个查询者的等待任务。
+            await asyncio.wait((refresh_task, self.model_published), return_when=asyncio.FIRST_COMPLETED)
+            if self.stopped:
+                if refresh_task.cancelled():
+                    raise asyncio.CancelledError
+                raise AgyError("CLOSED", "插件已停用。")
+            if epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if cached := self._cached_models():
+                return cached
+            if not refresh_task.done():
+                # 目录已发布，但唤醒查询者前 CLI 身份变化。
+                raise cli_changed()
+            if refresh_task.cancelled():
+                raise AgyError("BUSY", "模型目录探测已让出并发槽，请稍后重试。")
+            models, result_identity, result_epoch = refresh_task.result()
+            if result_epoch != self.model_epoch:
+                raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
+            if result_identity is not None and result_identity != configured_binary_identity(self.settings):
+                raise cli_changed()
+            return list(models)
         finally:
             # 完成回调可能已经清空本轮计数，不能影响下一轮刷新。
             if self.model_refresh is refresh_task:
                 self.model_refresh_waiters -= 1
-                if not self.model_refresh_waiters and not refresh_task.done():
-                    refresh_task.cancel()
-
-    async def _wait_for_models(self, refresh_task, acquired, epoch) -> list[str]:
-        if acquired is not None and not acquired.is_set() and not refresh_task.done():
-            wait_acquired = asyncio.create_task(acquired.wait())
-            try:
-                async with asyncio.timeout(self.settings.queue_timeout):
-                    await asyncio.wait(
-                        (wait_acquired, refresh_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-            except TimeoutError:
-                raise AgyError("BUSY", "等待模型目录刷新排队超时。") from None
-            finally:
-                wait_acquired.cancel()
-                await asyncio.gather(wait_acquired, return_exceptions=True)
-        try:
-            models, result_identity, result_epoch = await asyncio.shield(refresh_task)
-        except AgyError as exc:
-            # 等待并发槽期间，最后一个聊天会话可能刚好填满会话池并带回目录。
-            if exc.code == "BUSY" and not self.stopped and epoch == self.model_epoch:
-                if cached := self._cached_models():
-                    return cached
-            raise
-        if self.stopped:
-            raise AgyError("CLOSED", "插件已停用。")
-        if result_epoch != self.model_epoch:
-            raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
-        if (
-            result_identity is not None
-            and result_identity != configured_binary_identity(self.settings)
-        ):
-            self.model_cache = []
-            self.model_cache_identity = None
-            raise cli_changed()
-        return list(models)
+                if not self.model_refresh_waiters:
+                    self._cancel_model_refresh()
 
     def _models_done(self, task):
         if not task.cancelled():
             task.exception()
         if self.model_refresh is task:
             self.model_refresh = None
-            self.model_refresh_acquired = None
+            self.model_published = None
             self.model_refresh_waiters = 0
         self._unregister_idle_runtime()
 
@@ -585,16 +578,9 @@ class Runtime:
         if self.sweeper is None and not self.retiring and self.model_refresh is None:
             BACKGROUND_RUNTIMES.discard(self)
 
-    async def _refresh_models(
-        self,
-        acquired: asyncio.Event | None = None,
-        epoch: int | None = None,
-    ):
+    async def _refresh_models(self, start_epoch: int):
         async with self.lease(uuid.uuid4().hex, temporary=True, allow_eviction=False) as session:
             session.catalog_probe = True
-            if acquired is not None:
-                acquired.set()
-            start_epoch = self.model_epoch if epoch is None else epoch
             if start_epoch != self.model_epoch:
                 raise AgyError("MODEL", "登录状态已变化，请重新获取模型目录。")
             if cached := self._cached_models():
@@ -682,7 +668,7 @@ class Runtime:
         async with self.pool:
             self.pool.notify_all()
         if self.model_refresh:
-            self.model_refresh.cancel()
+            self._cancel_model_refresh()
             await asyncio.gather(self.model_refresh, return_exceptions=True)
         if self.sweeper:
             self.sweeper.cancel()
