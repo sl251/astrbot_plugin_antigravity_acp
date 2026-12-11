@@ -81,6 +81,7 @@ class Session:
     timed_out_tool: TimedOutTool | None = None
     cli_identity: tuple | None = None
     temporary: bool = False
+    catalog_probe: bool = False
     closing_previous_client: bool = False
     generation: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
     last_turn: dict | None = None
@@ -168,6 +169,7 @@ class Runtime:
         self.info_lock = asyncio.Lock()
         self.model_refresh = None
         self.model_refresh_acquired = None
+        self.model_refresh_waiters = 0
         self.model_epoch = 0
         self.model_cache: list[str] = []
         self.model_cache_time = 0.0
@@ -281,6 +283,11 @@ class Runtime:
             if retiring_key not in claimed and not closer.done():
                 self.reservations[key] = retiring_key
                 return True
+        # 探测会在握手后主动释放槽位，即使最后一个查询者取消也要等到清理完成。
+        # 仍在退役的探测可能已被另一名等待者预订，不能借此提前淘汰聊天。
+        if (any(s.catalog_probe for s in self.sessions.values())
+                or any(s.catalog_probe for s, _ in self.retiring.values())):
+            return False
         idle = ((k, s) for k, s in self.sessions.items() if not s.busy)
         victim = min(idle, key=lambda pair: pair[1].used_at, default=None)
         if victim is None:
@@ -354,7 +361,8 @@ class Runtime:
 
     @asynccontextmanager
     async def lease(
-        self, key: str, temporary: bool, *, deadline: float | None = None, **reserve_options,
+        self, key: str, temporary: bool, *, deadline: float | None = None,
+        allow_eviction: bool = True,
     ):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
@@ -362,7 +370,10 @@ class Runtime:
             deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         try:
             async with asyncio.timeout_at(deadline):
-                session = await self._reserve(key, deadline, temporary, **reserve_options)
+                if allow_eviction:
+                    session = await self._reserve(key, deadline, temporary)
+                else:
+                    session = await self._reserve(key, deadline, temporary, allow_eviction=False)
                 # 获得租约后、首次让出事件循环前标记，目录探测和匿名请求均不可管理。
                 session.temporary = temporary
         except TimeoutError:
@@ -514,7 +525,19 @@ class Runtime:
             )
             self.model_refresh.add_done_callback(self._models_done)
         refresh_task = self.model_refresh
-        acquired = self.model_refresh_acquired
+        if refresh_task.cancelling():
+            raise AgyError("BUSY", "模型目录探测正在结束，请稍后重试。")
+        self.model_refresh_waiters += 1
+        try:
+            return await self._wait_for_models(refresh_task, self.model_refresh_acquired, epoch)
+        finally:
+            # 完成回调可能已经清空本轮计数，不能影响下一轮刷新。
+            if self.model_refresh is refresh_task:
+                self.model_refresh_waiters -= 1
+                if not self.model_refresh_waiters and not refresh_task.done():
+                    refresh_task.cancel()
+
+    async def _wait_for_models(self, refresh_task, acquired, epoch) -> list[str]:
         if acquired is not None and not acquired.is_set() and not refresh_task.done():
             wait_acquired = asyncio.create_task(acquired.wait())
             try:
@@ -555,6 +578,7 @@ class Runtime:
         if self.model_refresh is task:
             self.model_refresh = None
             self.model_refresh_acquired = None
+            self.model_refresh_waiters = 0
         self._unregister_idle_runtime()
 
     def _unregister_idle_runtime(self):
@@ -567,6 +591,7 @@ class Runtime:
         epoch: int | None = None,
     ):
         async with self.lease(uuid.uuid4().hex, temporary=True, allow_eviction=False) as session:
+            session.catalog_probe = True
             if acquired is not None:
                 acquired.set()
             start_epoch = self.model_epoch if epoch is None else epoch

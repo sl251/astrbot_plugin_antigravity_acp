@@ -160,3 +160,100 @@ class CatalogPoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.sessions, {"chat": chat})
             self.assertFalse(runtime.retiring)
             self.assertEqual(runtime.active_leases, 0)
+
+    async def test_last_waiter_cancels_queued_probe_before_it_can_start(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=1, max_pending=1)
+        async with runtime.lease("busy", temporary=False):
+            lookup = asyncio.create_task(runtime.get_models())
+            async with asyncio.timeout(2):
+                while not runtime.callers:
+                    await asyncio.sleep(0)
+            lookup.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await lookup
+            async with asyncio.timeout(2):
+                while runtime.model_refresh is not None:
+                    await asyncio.sleep(0)
+            self.assertEqual(runtime.callers, 0)
+            self.launch.assert_not_called()
+        self.assertEqual(await runtime.get_models(), ["gemini-test", "opaque-id"])
+
+    async def test_new_chat_waits_for_live_and_retiring_probe_even_after_cancel(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                runtime = self.runtime(max_sessions=2, max_concurrent=2, max_pending=2)
+                original = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+                runtime.sessions["original"] = original
+                started, finish, cancelled, unwind, retiring, closed = (
+                    asyncio.Event() for _ in range(6)
+                )
+
+                async def close_probe():
+                    retiring.set()
+                    await closed.wait()
+
+                async def open_probe(session, system):
+                    session.client = SimpleNamespace(alive=True, close=close_probe)
+                    session.cli_identity = self.identity.return_value
+                    started.set()
+                    try:
+                        await finish.wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        await unwind.wait()
+                        raise
+                    return {"models": {"availableModels": [{"modelId": "gemini-catalog"}]}}
+
+                async def chat(key):
+                    async with runtime.lease(key, temporary=False) as session:
+                        session.client = SimpleNamespace(alive=True, close=AsyncMock())
+
+                with patch.object(runtime, "open", side_effect=open_probe):
+                    lookup = asyncio.create_task(runtime.get_models())
+                    jobs = [lookup]
+                    try:
+                        await asyncio.wait_for(started.wait(), 2)
+                        if cancel:
+                            lookup.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await lookup
+                            await asyncio.wait_for(cancelled.wait(), 2)
+                            with self.assertRaises(AgyError) as retry:
+                                await runtime.get_models()
+                            self.assertEqual(retry.exception.code, "BUSY")
+
+                        first = asyncio.create_task(chat("next"))
+                        jobs.append(first)
+                        await asyncio.sleep(0)
+                        self.assertIs(runtime.sessions.get("original"), original)
+                        self.assertEqual(runtime.callers, 1)
+                        finish.set()
+                        unwind.set()
+                        await asyncio.wait_for(retiring.wait(), 2)
+                        second = asyncio.create_task(chat("another"))
+                        jobs.append(second)
+                        await asyncio.sleep(0)
+                        self.assertEqual(runtime.callers, 2)
+                        self.assertIs(runtime.sessions.get("original"), original)
+                        self.assertEqual(runtime.pool_stats()["live_processes"], 2)
+                        with self.assertRaises(AgyError) as limit:
+                            await chat("overflow")
+                        self.assertEqual(limit.exception.code, "BUSY")
+                        second.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await second
+                        closed.set()
+                        await asyncio.wait_for(first, 2)
+                        if not cancel:
+                            self.assertEqual(await lookup, ["gemini-catalog"])
+                        self.assertEqual(set(runtime.sessions), {"original", "next"})
+                        original.client.close.assert_not_awaited()
+                        self.assertIsNone(runtime.telemetry.peek_tombstone("original"))
+                        self.assertFalse(runtime.reservations)
+                        self.assertEqual(runtime.callers, 0)
+                        self.assertEqual(runtime.active_leases, 0)
+                    finally:
+                        finish.set()
+                        unwind.set()
+                        closed.set()
+                        await asyncio.gather(*jobs, return_exceptions=True)
