@@ -110,7 +110,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 | :--- | :--- | :--- |
 | **国内网络代理** | 插件 `proxy_mode=custom` + `proxy_url` | 仅注入给 `agy` 子进程（如 `http://127.0.0.1:7890`），不影响其他国内模型；Docker 内请填宿主机内网 IP 或 `host.docker.internal`。 |
 | **开启工具 / 识图** | 插件 `enable_tools` / `enable_images`<br />+ 宿主模型勾选 `tool_use` / `image` | **两处均需开启**，然后重载插件；可按实例通过 `agy_tools_mode`（`chat` / `tools` / `inherit`）分流。 |
-| **本地附图授权目录** | 插件 `media_roots` | 使用自动附图插件或工具回看本地图时，将宿主落盘目录（Docker 默认 `/AstrBot/data/temp`）加入后重载。 |
+| **本地附图授权目录** | 插件 `media_roots` | 在支持本地路径的环境中，加入宿主落盘目录（Linux 容器通常为 `/AstrBot/data/temp`）后重载。原生 Windows 请用内嵌 PNG/JPEG 或可访问的图片链接。 |
 
 启用工具后，可在 `eager_mcp_tools` 填入需要提前加载完整参数表的宿主工具名，或填 `*` 加载全部工具，然后重载插件。留空沿用 CLI 默认行为。选择性加载已在 AGY CLI 1.5.26 验证。
 
@@ -122,9 +122,11 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 | 历史重放字节预算（`history_bytes`） | 4096–180224 字节（最大 176 KiB） | 160000 字节 |
 | 历史图片保留窗口（`keep_recent_image_turns`） | 0–8 轮 | 2 轮 |
 
-会话池满时仍可提前回收旧会话。重建时优先保留最近的完整历史轮次，预算包含当前文本及历史包装。上限依据 AGY CLI 1.5.27 的实测选定，更大的测试请求出现了尾部输入丢失。实际可用上下文取决于 CLI 和所选模型，调大预算会增加重放耗时和模型输入量。
+新聊天在池满时仍可回收空闲会话。查询模型优先使用 5 分钟内的握手结果。缓存失效且没有空位时，刷新可能返回 `BUSY`，已有聊天会话会保留。
 
-开启图片输入后，重建会话时会尝试回放最近 N 条历史用户消息里的本地或内嵌图片。纯文本用户消息也占一轮，工具结果附图按续轮规则处理。设为 `0` 时，历史图片仅保留哈希占位。插件不会重新下载历史链接。历史图片有独立的数量、字节和总超时预算，只在保留完整文本后还有余量容纳图片标注时才附上。复用原生会话时由 CLI 保持已有上下文。
+`history_bytes` 按最终发送的 UTF-8 文本计量，包含命令转义、历史包装、图片标注和临时上下文。重建时优先保留当前输入和最近的完整历史轮次。必需内容单独超限时返回 `INPUT_LIMIT`。上限依据 AGY CLI 1.5.27 的实测选定，更大的测试请求出现了尾部输入丢失。实际可用上下文取决于 CLI 和所选模型，调大预算会增加重放耗时和模型输入量。
+
+开启图片输入后，重建会话时会尝试回放最近 N 条历史用户消息里的本地或内嵌图片。纯文本用户消息也占一轮，工具结果附图按续轮规则处理。设为 `0` 时，历史图片仅保留哈希占位。插件不会重新下载历史链接。历史图片有独立的数量、字节和总超时预算，只在保留完整文本后还有余量容纳图片标注时才附上。同一会话中已校验且身份未变的历史图片在复用时可跳过重复解码，重建时会重新校验需要回放的图片。
 
 > 官方 CLI 按白名单接收用户目录、PATH、临时目录、代理和 CA 路径等环境变量。登录、ACP 和额度查询还会保留对应平台的认证会话信息。使用带凭据的代理时，CLI 会收到完整的代理 URL。Docker 内的代理地址和 CA 路径必须在容器内可用。详见 [子进程环境隔离](docs/security-hygiene.md#cli-子进程环境隔离)。
 
@@ -164,7 +166,9 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 <details>
 <summary><strong>展开更多具体报错排障（图片目录 / 工具超时 / 历史重写 / 工具看图 / 斜杠劫持 / QQ 私聊指令）</strong></summary>
 
-- **带图消息报 `IMAGE_PATH 图片不在已授权媒体目录内`**：宿主落盘图片默认在 `data/temp`（Docker 为 `/AstrBot/data/temp`），加入 `media_roots` 后重载插件即可；QQ 直传 HTTP 图片不受此限（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
+- **带图消息报 `IMAGE_PATH`** 时，先看「环境与认证」里的平台提示。原生 Windows 设置 `media_roots` 也无法启用本地路径。Linux 容器请检查实际落盘目录和授权范围（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
+- **某个模型用不了工具** 时，在「工具权限 → 实例能力预览」选择该实例。下方的全局策略适用于所有允许工具的实例。显示「需同步」时先核对模型配置。关闭联网搜索后，CLI 仍可能在插件观察到调用前发出请求（[#100](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/100)）。
+- **复用率偏低** 时，在「运行监控」查看常见重建原因和处理建议。展开调用明细可分别查看当前输入、历史回放和临时上下文的字节数。
 - **工具耗时久后报 `TOOL_STALE` / `TOOL_TIMEOUT`**：确认版本 ≥ `v0.8.6`。满足同运行与历史前缀校验的迟到结果将重建一次无工具总结，禁止重复执行工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：确认版本 ≥ `v0.8.2` 并检查续聊轮是否 `reused=true`；真实历史编辑仍会触发重建。详见[会话复用与历史重写](docs/troubleshooting.md#会话复用与历史重写)。
 - <a id="mcp-image-output"></a>**工具回看图片报 `TOOL_HISTORY`，或模型看不到 MCP 工具返回的图片**：从 `v0.9.0` 起，插件支持 `assistant / tool / user(图片)` 续轮校验及 MCP 图片回传。CLI 可能将工具返图保存为本地文件。这些文件仍受原生读取权限限制，模型可能无法看到图片。用户直接发图走独立链路。[#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)

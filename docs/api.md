@@ -52,6 +52,8 @@ GET `setup/status` 返回 `cached_models`、`efforts_by_model`、`providers`、`
 
 ## 工具策略
 
+`setup/status` 返回的 `environment.local_image_paths_supported` 表示宿主 Python 是否具备读取本地图片路径所需的文件操作能力。此值为真时仍需配置 `media_roots`。工具权限页按实例展示图片、MCP、搜索与读取的已加载配置。未加载、已停用或配置漂移时，面板将能力标为未知。预览切换不修改配置，实际调用还取决于模型和当轮宿主条件。
+
 GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成功响应使用相同的策略对象。POST 至少带一个已知工具字段，`read_file: "deny"|"allow_once"`、`search_web: "deny"|"allow"`，二者默认拒绝。仅持久化提交的 `builtin_read_file` / `builtin_search_web`；存盘失败回滚。工具行的 `policy` 为保存值，`effective` 为加载策略在所需条件满足时的全局可用性，`choices` 由后台决定。任一保存值待重载则顶层 `reload_required=true`。总闸由宿主插件配置保存，实例模式走 `provider-update`。
 
 | 能力 | 运行边界 |
@@ -82,6 +84,10 @@ CLI 额度桶的 `reset_time` 缺失、为 `null` 或为空字符串时，快照
 ## 近 24 小时运行统计
 
 GET `monitor/status` 使用 schema v2，含 `routing`、失败摘要、窗口及 `instances`。每实例 `summary` 和 `recent_turns` 使用合并后的实时和已恢复样本；保留最多 100 轮，接口返回最近 20 轮。`/agy cost` 同源。`historical: true` 表示已恢复样本，`history_storage` 为 `available` / `memory_only`，未加载为 `null`。`pool`、`latest_context` 与运行状态来自当前 runtime。缺失用量保持 `null`，复用率按实际发出的轮次计算。额度查询不进入生成统计。[落盘字段、保留期限及降级](architecture.md#监控明细存储)
+
+`summary.rebuild_summary` 仅统计已发送、有稳定会话身份且排除 `cold_start` 和 `no_identity` 的重建。每轮只计一个主因。`total` 为重建总数，`reason` 和 `count` 是最常见主因及其次数。无样本时返回 `null`。同一主因出现至少两次时，面板可显示对应提示。
+
+完成计量的轮次满足 `prompt_bytes = current_bytes + replay_bytes + transient_wire_bytes`。三项依次为必需的当前输入或工具交换、历史文本和图片标注、带包装和分隔符的临时上下文，均以 UTF-8 计量，图片二进制数据单独限额。旧记录缺少分项时不推算回放量，计量前终止的请求将未知字节数和裁剪条数记为 `null`。
 
 GET `monitor/turns` 使用 schema v1，仅由前端折叠明细面板按需读取（同样校验 Dashboard 管理员与 `no-store`、不触发任何 CLI 或模型请求），返回 `sampled_at`、`window` 及 `instances[].turns`（每实例近 24 小时最多 100 轮脱敏调用记录，最新在前，字段投影与 `recent_turns` 一致）。
 
