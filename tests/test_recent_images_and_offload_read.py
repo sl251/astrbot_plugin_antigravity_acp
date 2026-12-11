@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import importlib
 import json
 import os
 import struct
@@ -19,7 +20,7 @@ from tests.fixture_env import fake_cli_controls
 from agy_provider.builtin_tools import BuiltinDenied
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError
-from agy_provider.media import prepare_media, validate_image
+from agy_provider.media import DeferredHistory, ImageFingerprints, prepare_media, validate_image
 from agy_provider.messages import digest, normalize, prompt_blocks
 from agy_provider.process import LaunchInfo, launch_args as real_launch_args
 from agy_provider.sessions import Runtime, Session
@@ -178,6 +179,84 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="agy-recent-imgs-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    async def test_provider_only_validates_cached_history_when_replay_uses_it(self):
+        from tests.test_tools_mode import _load_provider_module
+
+        log = self.root / "lazy.jsonl"
+        url = _png_data_url()
+        with (
+            patch.dict(sys.modules, _load_provider_module(self.root)),
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(log)}),
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
+            patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "echo"]),
+            patch("agy_provider.media.validate_image", wraps=validate_image) as check,
+        ):
+            sys.modules.pop("agy_provider.provider", None)
+            module = importlib.import_module("agy_provider.provider")
+            module.configure(Settings(auth_bridge=False, enable_images=True, history_bytes=4096))
+            self.addCleanup(module.configure, Settings())
+            provider = module.AgyProvider({"id": "images", "model": "gemini-test"}, {})
+            self.addAsyncCleanup(provider.terminate)
+            first = await provider.text_chat(prompt="photo", session_id="s", image_urls=[url])
+            history = [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "photo"}, {"type": "image_url", "image_url": {"url": url}},
+                ]},
+                {"role": "assistant", "content": first.completion_text},
+            ]
+            self.assertEqual(check.call_count, 1)
+            second = await provider.text_chat(prompt="again", session_id="s", contexts=history)
+            self.assertTrue(provider.runtime.telemetry.history[-1]["reused"])
+            following = history + [
+                {"role": "user", "content": "again"}, {"role": "assistant", "content": second.completion_text},
+            ]
+            await provider.text_chat(prompt="third", session_id="s", contexts=following)
+            self.assertTrue(provider.runtime.telemetry.history[-1]["reused"])
+            self.assertEqual(check.call_count, 1)
+            # On rebuild the text budget can remove this turn before media I/O.
+            await provider.text_chat(prompt="p" * 3900, session_id="s", contexts=history, system_prompt="changed")
+            self.assertEqual(check.call_count, 1)
+            await provider.text_chat(prompt="recall", session_id="s", contexts=history, system_prompt="new")
+            self.assertEqual(check.call_count, 2)
+            await provider.text_chat(prompt="photo", session_id="s", image_urls=[url])
+            self.assertEqual(check.call_count, 3)  # Current input always revalidated.
+
+        events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([e["block_types"].count("image") for e in events if e["event"] == "prompt"],
+                         [1, 0, 0, 0, 1, 1])
+
+    async def test_deferred_local_image_requires_same_stamp_and_validated_content(self):
+        settings = Settings(enable_images=True, media_roots=(str(self.root),))
+        cache = ImageFingerprints()
+        path = str(self.root / "image.png")
+        stamp = [1]
+        image = [_png_bytes()]
+
+        def local(source, settings, *, metadata_only=False):
+            return tuple(stamp) if metadata_only else (image[0], tuple(stamp))
+
+        history = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": path}}]}]
+        with patch("agy_provider.media._local", side_effect=local), patch(
+            "agy_provider.media.validate_image", wraps=validate_image,
+        ) as check:
+            await prepare_media([], "x", None, [path], settings, cache=cache, scope="s")
+            lazy = DeferredHistory()
+            before, _ = await prepare_media(history, "x", None, None, settings, cache=cache, scope="s", deferred=lazy)
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(before[0]["content"][0]["type"], "historical_image")
+            stamp[0] += 1
+            image[0] = _png_bytes((90, 80, 70))
+            self.assertEqual(await lazy.load([before[0]["content"]], 1), {})
+            self.assertEqual(check.call_count, 2)
+            stamp[0] += 1
+            newer, _ = await prepare_media(history, "x", None, None, settings, cache=cache, scope="s",
+                                           deferred=DeferredHistory())
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(newer[0]["content"][0]["type"], "image")
+            await prepare_media(history, "x", None, None, settings, cache=cache, scope="other",
+                                deferred=DeferredHistory())
+            self.assertEqual(check.call_count, 4)
 
     async def test_prepare_media_window_and_tool_continuation_and_dedupe_consistency(self):
         urls = [_png_data_url((i * 40 + 10, 20, 30)) for i in range(4)]

@@ -3,7 +3,8 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 from .errors import AgyError
@@ -358,6 +359,9 @@ class ConversationInput:
     system_bytes: int = 0
     # The retained tool turn may append exchanges after this user message.
     persisted_user: tuple[int, str] | None = None
+    load_history_images: Callable[[tuple, int], Awaitable[dict]] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not self.system_bytes and self.system:

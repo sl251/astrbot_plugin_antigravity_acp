@@ -250,11 +250,18 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
             # messages rather than truncating an already quoted turn.
             plan = prepare(commands)
 
+    load_images = state.request.load_history_images
+    state.request.load_history_images = None
     images = []
     current_has_image = any(p["type"] == "image" for p in plan.current)
     if current_has_image or plan.image_turns:
         if image_capability(getattr(session.client, "capabilities", {})):
-            images = history_image_blocks(plan)
+            loaded = None
+            if load_images and plan.image_turns:
+                loaded = await load_images(plan.image_turns, plan.image_slots)
+                if runtime.stopped:
+                    raise AgyError("CLOSED", "插件已停用。")
+            images = history_image_blocks(plan, loaded)
         elif current_has_image:
             raise AgyError("IMAGE_CAPABILITY", "当前 CLI/model 没有声明图片输入能力。")
     state.prompt = plan.render(images)
