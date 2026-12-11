@@ -1009,6 +1009,8 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {"astrbot.core.config.default": fake_default}):
             snap = self.service.snapshot("admin")
 
+        from agy_provider.media import local_image_paths_supported
+        self.assertIs(snap["environment"]["local_image_paths_supported"], local_image_paths_supported())
         self.assertEqual(snap["environment"]["plugin_version"], PLUGIN_VERSION)
         self.assertEqual(snap["environment"]["host_version"], "4.29.4")
         self.assertNotIn("install_command", snap["environment"])

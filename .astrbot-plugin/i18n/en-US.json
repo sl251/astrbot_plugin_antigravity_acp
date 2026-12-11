@@ -71,7 +71,7 @@
     },
     "history_bytes": {
       "description": "History replay byte budget",
-      "hint": "Keeps newer input first and records how many old messages were omitted. Integer range: 4096–180224. Invalid values revert to the default and log a warning."
+      "hint": "Counts final UTF-8 text, including command escapes, temporary context and history wrappers. Keeps newer input first. Integer range: 4096–180224. Invalid values revert to the default and log a warning."
     },
     "max_output_bytes": {
       "description": "Combined response and thinking byte limit per turn",
@@ -155,7 +155,7 @@
     },
     "media_roots": {
       "description": "Allowed media directories (absolute paths, no symlinks)",
-      "hint": "Only local images under these absolute directories are allowed, with no symlink in any path component. Leave empty to deny all local and file:// images."
+      "hint": "Only local images under these absolute directories are allowed, with no symlink in any path component. Leave empty to deny all local and file:// images. Native Windows cannot read local image paths. Use inline PNG/JPEG or an accessible image link."
     }
   }
 }

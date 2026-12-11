@@ -226,6 +226,45 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["block_types"].count("image") for e in events if e["event"] == "prompt"],
                          [1, 0, 0, 0, 1, 1])
 
+    async def test_unsupported_local_paths_explain_alternatives_even_without_roots(self):
+        with patch("agy_provider.media.local_image_paths_supported", return_value=False):
+            with self.assertRaises(AgyError) as caught:
+                await prepare_media([], "x", None, [str(self.root / "test.png")], Settings(enable_images=True))
+        self.assertEqual(caught.exception.code, "IMAGE_PATH")
+        self.assertIn("内嵌 PNG/JPEG", caught.exception.public_message)
+
+    async def test_current_context_image_time_does_not_consume_deferred_replay_time(self):
+        from agy_provider.media import _Images
+
+        settings = Settings(enable_images=True)
+        cache, lazy = ImageFingerprints(), DeferredHistory()
+        url = _png_data_url()
+        await prepare_media([], "photo", None, [url], settings, cache=cache, scope="s")
+        part = {"type": "image_url", "image_url": {"url": url}}
+        contexts = [
+            {"role": "user", "content": [part]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [part]},
+        ]
+        parts = _Images.parts
+        history_loader = None
+
+        async def simulate_slow_current(loader, value, **options):
+            nonlocal history_loader
+            if options.get("best_effort"):
+                history_loader = loader
+            elif not options.get("historical") and value:
+                # The historical deadline passes while loading current input.
+                history_loader.deadline = 0.0
+            return await parts(loader, value, **options)
+
+        with patch.object(_Images, "parts", simulate_slow_current):
+            before, _ = await prepare_media(contexts, None, None, None, settings,
+                                            cache=cache, scope="s", deferred=lazy)
+        self.assertEqual(before[-1]["content"][0]["type"], "image")
+        replay = await lazy.load([before[0]["content"]], 1)
+        self.assertEqual(len(replay), 1)
+
     async def test_deferred_local_image_requires_same_stamp_and_validated_content(self):
         settings = Settings(enable_images=True, media_roots=(str(self.root),))
         cache = ImageFingerprints()

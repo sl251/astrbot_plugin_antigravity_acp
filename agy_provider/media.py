@@ -200,15 +200,20 @@ def validate_image(data: bytes, declared: str | None, settings) -> dict:
     return {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode()}
 
 
+def local_image_paths_supported() -> bool:
+    """Whether the running Python platform supports the required path operations."""
+    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
 def _local(source: str, settings, *, metadata_only=False):
     path = Path(source)
     if not path.is_absolute() or ".." in path.parts:
         raise _error("IMAGE_PATH", "图片须位于已授权媒体目录，不允许路径穿越。")
+    if not local_image_paths_supported():
+        raise _error("IMAGE_PATH", "此平台不支持本地图片路径，请改用内嵌 PNG/JPEG 或可访问的图片链接。")
     roots = [Path(root) for root in settings.media_roots]
     if not any(path.is_relative_to(root) and root.is_absolute() for root in roots):
         raise _error("IMAGE_PATH", "图片不在已授权媒体目录内。")
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
-        raise _error("IMAGE_PATH", "此平台没有安全的无符号链接媒体读取接口。")
     descriptor = None
     try:
         descriptor = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
@@ -838,6 +843,10 @@ async def prepare_media(
     for index, content in retained.items():
         raw_list[index]["content"] = content
     history_images.deferred = None
+    # Freeze the replay allowance before processing current contexts or extras.
+    if deferred is not None and deferred.sources:
+        deferred.loader = history_images
+        deferred.remaining = history_images.deadline - asyncio.get_running_loop().time()
     for index, message in enumerate(raw_list):
         if index in retained_history_indices:
             continue
@@ -847,9 +856,6 @@ async def prepare_media(
             message.get("content"), allow_images=message.get("role") == "user",
             historical=historical, dedupe=index not in tool_image_indices,
         )
-    if deferred is not None and deferred.sources:
-        deferred.loader = history_images
-        deferred.remaining = history_images.deadline - asyncio.get_running_loop().time()
     extra_images = _Images(settings, cache, scope) if raw_tail is not None else images
     extras = await extra_images.parts(extra_parts or [])
     if not isinstance(extras, list):
