@@ -515,13 +515,20 @@ class DeferredHistory:
                 if len(loaded) >= slots:
                     return loaded
                 sha = part.get("image_sha256")
-                source = self.sources.pop(sha, None)
-                if source is None:
+                candidates = self.sources.pop(sha, None)
+                if not candidates:
                     continue
-                image = await self.loader.recent_block(*source)
-                # A local file may have changed since the metadata-only pass.
-                if image["type"] == "image" and digest(image) == sha:
-                    loaded[sha] = image
+                # Prefer immutable inline data. A matching local path can change
+                # after preflight and must not displace a valid copy of the image.
+                sources = sorted(
+                    candidates.values(),
+                    key=lambda item: item[1] is None and not item[0].startswith("data:"),
+                )
+                for source in sources[:self.loader.settings.image_max_count * 4]:
+                    image = await self.loader.recent_block(*source)
+                    if image["type"] == "image" and digest(image) == sha:
+                        loaded[sha] = image
+                        break
         return loaded
 
 
@@ -690,7 +697,7 @@ class _Images:
             sha = self.cache.entries.get(cache_key)
             if sha is None:
                 raise _UncachedHistory
-            self.deferred.setdefault(sha, (source, declared_norm))
+            self.deferred.setdefault(sha, {})[cache_key] = (source, declared_norm)
             return {"type": "historical_image", "image_sha256": sha}
         if (
             len(self.unique) >= self.settings.image_max_count

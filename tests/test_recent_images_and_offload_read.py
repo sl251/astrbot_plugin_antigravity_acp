@@ -265,6 +265,26 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
         replay = await lazy.load([before[0]["content"]], 1)
         self.assertEqual(len(replay), 1)
 
+    async def test_deferred_replay_prefers_same_inline_image_over_a_changed_file(self):
+        settings = Settings(enable_images=True, image_max_count=1, media_roots=(str(self.root),))
+        cache, lazy = ImageFingerprints(), DeferredHistory()
+        path = str(self.root / "image.png")
+        sources = [path, _png_data_url()]
+        history = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": source}} for source in sources
+        ]}]
+        with patch("agy_provider.media._local", return_value=(_png_bytes(), (1,))) as local:
+            await prepare_media([], "photo", None, sources, settings, cache=cache, scope="s")
+            local.return_value = (1,)
+            before, _ = await prepare_media(history, "x", None, None, settings, cache=cache, scope="s", deferred=lazy)
+            parts = before[0]["content"]
+            self.assertEqual(len(parts), 1)
+            local.reset_mock()
+            local.return_value = (_png_bytes((1, 2, 3)), (2,))
+            replay = await lazy.load([parts], 1)
+            local.assert_not_called()
+            self.assertEqual(list(replay), [parts[0]["image_sha256"]])
+
     async def test_deferred_local_image_requires_same_stamp_and_validated_content(self):
         settings = Settings(enable_images=True, media_roots=(str(self.root),))
         cache = ImageFingerprints()
