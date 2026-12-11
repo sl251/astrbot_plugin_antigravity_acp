@@ -464,6 +464,40 @@ test("passed environment streamlines main hints and moves technical facts to adv
   assert.equal(diagTexts.some(t => t.includes("CLI 更新策略")), false);
 });
 
+test("local path limitations follow host support and a language change", async () => {
+  const data = base();
+  data.environment.local_image_paths_supported = false;
+  const ui = await boot(data);
+  assert.equal(ui.get("local-image-hint").hidden, false);
+  assert.match(ui.get("local-image-hint").textContent, /media_roots.*内嵌 PNG/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.match(ui.get("local-image-hint").textContent, /Local image paths.*inline PNG/);
+  data.environment.local_image_paths_supported = true;
+  ui.api.render(data);
+  assert.equal(ui.get("local-image-hint").hidden, true);
+});
+
+test("reuse hint shows only a recurring primary reason and never renders raw causes", async () => {
+  const ui = await boot();
+  const data = monitorPayload();
+  const summary = data.instances[0].summary;
+  const hint = () => collectNodes(ui.get("monitor-instances")).find(n => n.classList.contains("reuse-hint"));
+  summary.total_turns = 7;
+  summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /5 次会话重建中，3 次主因是空闲超时回收.*调高/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /3 of 5.*increasing the idle timeout/);
+  for (const [count, reason] of [[1, "pool_evicted"], [6, "idle_expired"], [3, "private-unknown"]]) {
+    summary.rebuild_summary = {total: 5, count, reason};
+    ui.api.renderMonitor(data);
+    assert.equal(hint(), undefined);
+  }
+});
+
 test("save feedback avoids redundant placeholder text and the page has no help popovers", async () => {
   const saved = base();
   saved.providers = [{id: "inst-1", model: "gemini-test", tools_mode: "chat", enabled: true}];
@@ -1033,6 +1067,9 @@ test("instance preview avoids promising tools on unknown, disabled, unloaded or 
     assert.equal(ui.get("tool-preview-mode").textContent, "工具模式 · " + label);
     assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
   }
+  render({config_drifted: true, tools_mode: "chat", effective_tools: false, modalities: ["text"]},
+    {global_enable_images: false});
+  assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
   render({modalities: ["text"]});
   assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
   render({}, {tool_policy: undefined});
@@ -1984,6 +2021,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     reused: idx % 2 === 0,
     rebuild_reasons: idx % 2 === 0 ? [] : ["history_host_trim"],
     prompt_bytes: 2048,
+    current_bytes: idx % 2 === 0 ? 1920 : 896, transient_wire_bytes: 128,
     replay_bytes: idx % 2 === 0 ? 0 : 1024,
     omitted_messages: idx === 0 ? 2 : 0,
     body_bytes: 512,
@@ -2064,7 +2102,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     .flatMap(r => collectNodes(r).map(n => n.textContent).filter(Boolean));
   assert.ok(detailTexts.includes("5,000")); // 1000 + 4000
   assert.ok(detailTexts.includes("5,250")); // 1000 + 4000 + 250
-  assert.ok(detailTexts.some(t => t.includes("裁剪 2 条")));
+  assert.ok(detailTexts.some(t => t.includes("本轮 1,920 B · 重放 0 B · 临时上下文 128 B · 裁剪 2 条")));
 
   // 翻到第 2 页看到第 21-25 条（含重启前 historical 标记）
   ui.get("turn-history-next").onclick();

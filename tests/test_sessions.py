@@ -545,6 +545,10 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AgyError) as rejected:
                 await self._run_turn(runtime, structured([], "x" * 4000), key="too-large")
             self.assertEqual(rejected.exception.code, "INPUT_LIMIT")
+            rejected_row = runtime.telemetry.safe_recent_turns(1)[0]
+            self.assertEqual(rejected_row["usage_status"], "not_sent")
+            for field in ("prompt_bytes", "replay_bytes", "current_bytes", "transient_wire_bytes", "omitted_messages"):
+                self.assertIsNone(rejected_row[field], field)
 
         prompts = [e["texts"] for e in _read_cli_log(self.log_path) if e["event"] == "prompt"]
         self.assertEqual(len(prompts), 3)

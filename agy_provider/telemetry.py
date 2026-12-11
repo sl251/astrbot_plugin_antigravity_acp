@@ -11,7 +11,7 @@ import statistics
 import time
 import uuid
 import weakref
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -318,14 +318,14 @@ class TurnMeter:
         self.rebuild_reasons: list[str] = []
         self.primary_reason: str | None = None
         self.history_relation: str = "unknown"
-        self.prompt_bytes: int = 0
+        self.prompt_bytes: int | None = None
         self.replay_bytes: int | None = None
         self.current_bytes: int | None = None
         self.transient_wire_bytes: int | None = None
         self.system_bytes: int = max(0, int(system_bytes))
         self.transient_bytes: int = max(0, int(transient_bytes))
         self.tool_schema_bytes: int = max(0, int(tool_schema_bytes))
-        self.omitted_messages: int = 0
+        self.omitted_messages: int | None = None
         self.estimate_method: str = estimate_method
         self.no_fallback = False
         self.builtin_used = False
@@ -406,11 +406,11 @@ class TurnMeter:
         reused: bool,
         reasons: list[str],
         history_relation: str,
-        prompt_bytes: int = 0,
+        prompt_bytes: int | None = None,
         replay_bytes: int | None = None,
         current_bytes: int | None = None,
         transient_wire_bytes: int | None = None,
-        omitted_messages: int = 0,
+        omitted_messages: int | None = None,
         native_session_id: str | None = None,
     ) -> None:
         self.reused = bool(reused)
@@ -421,11 +421,11 @@ class TurnMeter:
             if history_relation in _VALID_HISTORY_RELATIONS
             else "unknown"
         )
-        self.prompt_bytes = max(0, int(prompt_bytes))
+        self.prompt_bytes = _valid_nonneg_int(prompt_bytes)
         self.replay_bytes = _valid_nonneg_int(replay_bytes)
         self.current_bytes = _valid_nonneg_int(current_bytes)
         self.transient_wire_bytes = _valid_nonneg_int(transient_wire_bytes)
-        self.omitted_messages = max(0, int(omitted_messages))
+        self.omitted_messages = _valid_nonneg_int(omitted_messages)
         if native_session_id:
             self.native_session_tag = self._tracker.opaque_tag(native_session_id)
 
@@ -740,6 +740,7 @@ class TelemetryTracker:
         result["success_turns"] = sum(t["status"] == "ok" for t in self.history)
         result["failed_turns"] = stats["total_turns"] - result["success_turns"]
         result["rebuild_reasons"] = [[r, n] for r, n in stats["rebuild_reasons"] if r in REBUILD_REASON_PRIORITY]
+        result["rebuild_summary"] = stats["rebuild_summary"]
         if not stats["reported_usage_turns"]:
             result["total_input_other"] = result["total_output"] = None
         if stats["reported_usage_turns"] == stats["missing_cache_field_turns"]:
@@ -814,6 +815,17 @@ class TelemetryTracker:
             and "cold_start" not in t["rebuild_reasons"]
             and "no_identity" not in t["rebuild_reasons"]
         ]
+
+        # Count one primary cause per sent rebuild, including restored records.
+        # The older rebuild_reasons metric counts every matching reason.
+        causes = Counter(
+            pick_primary_reason([r for r in t["rebuild_reasons"] if r in REBUILD_REASON_PRIORITY]) or "unknown"
+            for t in candidates if not t["reused"]
+        )
+        rebuild_summary = None
+        if causes:
+            top = max(causes, key=lambda r: (causes[r], -_PRIORITY_RANK[r]))
+            rebuild_summary = {"total": causes.total(), "reason": top, "count": causes[top]}
 
         reported = [t for t in sent_turns if t["usage_status"] == "reported"]
         unavailable = [t for t in sent_turns if t["usage_status"] == "unavailable"]
@@ -913,6 +925,7 @@ class TelemetryTracker:
             "failed_cache_samples": len(failed_cache),
             "failed_output": failed_output,
             "rebuild_reasons": ranked_reasons,
+            "rebuild_summary": rebuild_summary,
             "evictions": dict(self.evictions),
         }
 

@@ -2,7 +2,26 @@ import {getLanguage, t} from "./i18n.js";
 import {isAuthDeniedError, parseBridgeError} from "./api.js";
 import {activeLogin, formatCompactTokens, formatDuration, formatEffortBadge, formatFaultBrief,
   monitorAgo, monitorCount, monitorPercent, monitorShortTime, monitorTime, panelRouting, toolsModeLabels,
-  turnStatusLabels} from "./formatters.js";
+  rebuildReasonLabels, turnStatusLabels} from "./formatters.js";
+
+const reuseTips = {
+  idle_expired: "若常在较长间隔后继续聊天，可调高空闲回收时间。",
+  pool_evicted: "若经常切换会话，可在内存允许时调高会话池上限。",
+  history_rewrite: "请检查是否有插件在每轮改写旧消息。",
+  history_host_trim: "请检查 AstrBot 的历史保留轮数和压缩设置。",
+  system_changed: "请检查人格或插件是否每轮都在更改系统提示。",
+  tool_hash_changed: "请检查每轮提供的工具列表和参数声明是否稳定。",
+};
+
+function reuseHint(summary) {
+  const {total, reason, count} = summary?.rebuild_summary || {};
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(count) || count < 2 || count > total
+      || typeof reason !== "string" || !Object.hasOwn(rebuildReasonLabels, reason)) return "";
+  const cause = t("近 24 小时的 {0} 次会话重建中，{1} 次主因是{2}。", [
+    monitorCount(total), monitorCount(count), t(rebuildReasonLabels[reason]),
+  ]);
+  return Object.hasOwn(reuseTips, reason) ? cause + " " + t(reuseTips[reason]) : cause;
+}
 
 export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, setTimeout, clearTimeout, action, switchTab, recover, sessions, onSnapshot, onDenied}) {
   let monitorTimer, monitorSnapshot, monitorSignature, monitorPending;
@@ -436,6 +455,8 @@ export function mountMonitor({dom: {$, badge, el, kvItem, svgNode}, store, api, 
           ),
         );
         overview.append(grid);
+        const hint = reuseHint(summary);
+        if (hint) overview.append(el("p", "hint-text reuse-hint", hint));
         if (row.enabled && row.instance_id && sessions) overview.append(sessions.sessionDisclosure(row.instance_id));
 
         const tokenChart = renderTokenChart(summary);

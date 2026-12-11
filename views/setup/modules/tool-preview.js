@@ -26,8 +26,9 @@ function previewValues(provider, setup, blocked, isToolReloadRequired) {
     && modalities.includes("tool_use");
 
   function toolStatus(id, allowed) {
+    if (blocked) return unknown;
     if (toolsOff) return off;
-    if (blocked || !toolsKnown || !Array.isArray(policy?.tools)) return unknown;
+    if (!toolsKnown || !Array.isArray(policy?.tools)) return unknown;
     const row = policy.tools.find(tool => tool.id === id);
     if (!row || typeof row.effective !== "boolean") return unknown;
     if (row.capability === "unverified") return t("未验证");
@@ -37,8 +38,8 @@ function previewValues(provider, setup, blocked, isToolReloadRequired) {
     return isToolReloadRequired(row, policy) ? t("{0}（待重载）", [current]) : current;
   }
 
-  const image = setup.global_enable_images === false ? off
-    : !blocked && setup.global_enable_images === true && modalities.includes("image") ? t("已启用") : unknown;
+  const image = blocked ? unknown : setup.global_enable_images === false ? off
+    : setup.global_enable_images === true && modalities.includes("image") ? t("已启用") : unknown;
   return [
     [t("图片输入"), image],
     [t("AstrBot MCP 工具"), toolStatus("astrbot_mcp", "取决于宿主")],
