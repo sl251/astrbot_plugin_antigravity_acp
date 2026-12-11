@@ -525,7 +525,7 @@ class DeferredHistory:
                     key=lambda item: item[1] is None and not item[0].startswith("data:"),
                 )
                 for source in sources[:self.loader.settings.image_max_count * 4]:
-                    image = await self.loader.recent_block(*source)
+                    image = await self.loader.recent_block(*source, expected_sha=sha)
                     if image["type"] == "image" and digest(image) == sha:
                         loaded[sha] = image
                         break
@@ -551,7 +551,7 @@ class _Images:
         except TimeoutError:
             raise _error("IMAGE_TIMEOUT", "图片读取或校验超时。") from None
 
-    async def _block(self, source, declared):
+    async def _block(self, source, declared, *, expected_sha=None):
         if not self.settings.enable_images:
             raise _error("IMAGES_DISABLED", "图片输入尚未启用。")
         if not isinstance(source, str):
@@ -594,11 +594,15 @@ class _Images:
             if self.byte_count + len(data) > self.settings.image_max_bytes:
                 raise _error("IMAGE_BYTES", "图片总量超过字节预算。")
         block = await _worker(validate_image, data, declared, self.settings)
+        block_sha = digest(block)
+        if expected_sha is not None and block_sha != expected_sha:
+            # A changed source cannot use up the quota for another valid copy.
+            return {"type": "historical_image", "image_sha256": expected_sha}
         if is_new:
             self.byte_count += len(data)
             self.unique[identity] = block
         block = self.unique[identity]
-        self.cache.remember(cache_key, digest(block))
+        self.cache.remember(cache_key, block_sha)
         self.sources[key] = block
         return block
 
@@ -670,7 +674,7 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def recent_block(self, source, declared=None):
+    async def recent_block(self, source, declared=None, *, expected_sha=None):
         """Best-effort loader for retained historical user turns; never hits remote URLs or fails the current turn."""
         if not isinstance(source, str):
             raise _error()
@@ -713,7 +717,7 @@ class _Images:
             timeout_budget = min(timeout_budget, self.settings.image_timeout)
         try:
             async with asyncio.timeout(timeout_budget):
-                return await self._block(source, declared_norm)
+                return await self._block(source, declared_norm, expected_sha=expected_sha)
         except (TimeoutError, AgyError, OSError, ValueError):
             return await self._historical_safe(source, declared)
 

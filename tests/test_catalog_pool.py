@@ -150,6 +150,43 @@ class CatalogPoolTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(lookup, 2)
                     self.assertEqual(caught.exception.code, "MODEL" if change == "login" else "CLI_CHANGED")
 
+    async def test_immediate_lookup_after_login_change_ignores_old_publication(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=1)
+        async with runtime.lease("chat", temporary=False) as session:
+            old = asyncio.create_task(runtime.get_models())
+            async with asyncio.timeout(2):
+                while not runtime.callers:
+                    await asyncio.sleep(0)
+            await runtime.open(session, "")
+            runtime.invalidate_model_cache()
+            # The previous lookup has been signalled but has not resumed yet.
+            with self.assertRaises(AgyError) as retry:
+                await runtime.get_models()
+            with self.assertRaises(AgyError) as stale:
+                await old
+            self.assertEqual(stale.exception.code, "MODEL")
+            self.assertEqual(retry.exception.code, "BUSY")
+        self.assertEqual(await runtime.get_models(), ["gemini-test", "opaque-id"])
+
+    async def test_failed_probe_cleanup_counts_as_occupied_without_blocking_normal_eviction(self):
+        runtime = self.runtime(max_sessions=2, max_concurrent=2)
+        failed = Session(catalog_probe=True, temporary=True)
+        failed.close = AsyncMock(side_effect=[OSError("synthetic"), None])
+        async with runtime.pool:
+            closer = runtime._retire("failed", failed)
+        with self.assertRaises(OSError):
+            await closer
+        original = Session(client=SimpleNamespace(alive=True, close=AsyncMock()))
+        runtime.sessions["chat"] = original
+        async with asyncio.timeout(2):
+            async with runtime.lease("new", temporary=False):
+                self.assertEqual(set(runtime.sessions), {"new"})
+                self.assertEqual(set(runtime.retiring), {"failed"})
+                self.assertEqual(runtime.pool_stats()["active_sessions"], 2)
+        await runtime.close()
+        self.assertEqual(failed.close.await_count, 2)
+        self.assertFalse(runtime.retiring)
+
     async def test_shutdown_still_cancels_probe_callers(self):
         runtime = self.runtime()
         started = asyncio.Event()

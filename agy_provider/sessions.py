@@ -286,7 +286,7 @@ class Runtime:
         # 探测会在握手后主动释放槽位，即使最后一个查询者取消也要等到清理完成。
         # 仍在退役的探测可能已被另一名等待者预订，不能借此提前淘汰聊天。
         if (any(s.catalog_probe for s in self.sessions.values())
-                or any(s.catalog_probe for s, _ in self.retiring.values())):
+                or any(s.catalog_probe and not closer.done() for s, closer in self.retiring.values())):
             return False
         idle = ((k, s) for k, s in self.sessions.items() if not s.busy)
         victim = min(idle, key=lambda pair: pair[1].used_at, default=None)
@@ -493,6 +493,8 @@ class Runtime:
 
     def invalidate_model_cache(self):
         self.model_epoch += 1
+        # A new login must not join a refresh already signalled for the previous one.
+        self._cancel_model_refresh()
         self.model_cache.clear()
         self.model_cache_time = 0.0
         self.model_cache_identity = None

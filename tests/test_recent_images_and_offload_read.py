@@ -285,6 +285,27 @@ class RecentHistoricalImagesTests(unittest.IsolatedAsyncioTestCase):
             local.assert_not_called()
             self.assertEqual(list(replay), [parts[0]["image_sha256"]])
 
+    async def test_changed_file_does_not_spend_the_last_slot_for_an_identical_local_copy(self):
+        settings = Settings(enable_images=True, image_max_count=1, media_roots=(str(self.root),))
+        cache, lazy = ImageFingerprints(), DeferredHistory()
+        paths = [str(self.root / name) for name in ("first.png", "second.png")]
+        history = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": path}} for path in paths
+        ]}]
+        files = {path: (_png_bytes(), (idx,)) for idx, path in enumerate(paths)}
+
+        def local(source, settings, *, metadata_only=False):
+            return files[source][1] if metadata_only else files[source]
+
+        with patch("agy_provider.media._local", side_effect=local):
+            await prepare_media([], "photo", None, paths, settings, cache=cache, scope="s")
+            before, _ = await prepare_media(history, "x", None, None, settings, cache=cache, scope="s", deferred=lazy)
+            parts = before[0]["content"]
+            files[paths[0]] = (_png_bytes((90, 80, 70)), (8,))
+            replay = await lazy.load([parts], 1)
+            self.assertEqual(list(replay), [parts[0]["image_sha256"]])
+            self.assertEqual(lazy.loader.byte_count, len(_png_bytes()))
+
     async def test_deferred_local_image_requires_same_stamp_and_validated_content(self):
         settings = Settings(enable_images=True, media_roots=(str(self.root),))
         cache = ImageFingerprints()
