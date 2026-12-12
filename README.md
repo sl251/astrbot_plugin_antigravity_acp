@@ -96,6 +96,8 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 安装完成后重载或重启插件。
 
+**升级到 [v0.15.0](CHANGELOG.md#01502026-12-12)** 可沿用现有配置。重载后发送 `/agy status` 核对版本。想了解长对话为何重建，可在「运行监控」展开调用明细。需要核对某个模型的工具设置时，打开「工具权限 → 实例能力预览」。
+
 ### 3. 在 WebUI 完成登录与选模
 
 打开 **AstrBot WebUI → 插件 → Antigravity ACP → 首次设置**（或由管理员私聊发送 `/agy setup`）：

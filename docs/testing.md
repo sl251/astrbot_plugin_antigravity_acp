@@ -26,7 +26,8 @@
 | #45 超时回填、收尾、防重放 | `python -m unittest tests.test_tool_pipeline tests.test_host_replay tests.test_b06_side_effects -v` |
 | #33 会话和持久历史 | `python -m unittest tests.test_tools_mode tests.test_tool_pipeline tests.test_sessions -v` |
 | #14 / #19 告警与定点 system 兼容 | `python -m unittest tests.test_system_prompt tests.test_safe_mode_rule tests.test_content_429 tests.test_notices tests.test_failure_guard -v` |
-| #24 / #32 当前图片与历史占位 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions tests.test_recent_images_and_offload_read -v` |
+| #24 / #32 / #95 当前图片与历史回放 | `python -m unittest tests.test_prompt_images tests.test_media tests.test_b07_b08_regressions tests.test_recent_images_and_offload_read -v` |
+| #101 模型目录、上下文预算、历史图片与监控 | `python -m unittest tests.test_catalog_pool tests.test_sessions tests.test_recent_images_and_offload_read tests.test_monitoring tests.test_turn_history -v` |
 | AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 | #98 架构分层边界、状态所有权与单轮清理契约 | `python -m unittest tests.test_architecture_boundaries tests.test_state_ownership tests.test_turn_boundaries -v` |
@@ -136,6 +137,16 @@ git diff --check
 - **Linux 容器与真实 CLI 实机（2026-12-10，`xiaoyu` `astrbot` 容器，提交 `1a5264a`）**：容器（Python 3.12.13）离线全量 610 项全绿（585 通过、25 跳过）；注入 AstrBot `4.30.0` `tool_loop_agent_runner.py` 运行 `tests.test_host_replay` 8 通过（2 项 4.29.4 用例跳过），`install_host_compat`/`uninstall_host_compat` 验证通过。使用官方原生二进制 `/AstrBot/data/tools/agy/antigravity`（CLI `1.5.27`，模型 `gemini-4-hydrogen`）完成隔离实测：`probe` 通过（5 个模型）、两轮对话复用（第 1 轮 `reused=False`、第 2 轮 `reused=True`）及 MCP 工具桥单次授权交接回填闭环（`tool_calls=1`、`status=ok`）。
 - **最终只读架构审核（`gpt-6.2-sol` `xhigh`，范围 `0e39afc..b6e6ff1`）**：结论为“可合并”，0 项阻断性回归或安全/并发缺陷；非阻断记录：`tests/test_architecture_boundaries.py` 中 `HOST_ADAPTER_MODULES` 暂未列入 `routing` 与 `session_admin`（目标范围内无对应反向导入，保留为后续维护守卫补充项）。
 - **未验证边界**：`b6e6ff1` 与纯文档收尾提交未重复触发真实 CLI 实机；Windows/macOS 实机 CLI、真实 WebUI iframe 交互、高并发长工具生产流量与多轮图片/超时回填真机流量未实机覆盖。
+
+### v0.15.0 长对话与会话诊断验收
+
+2026-12-12 在 [PR #102](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/102) 的 `83e5865` 上验收。合并提交 `8ab41f9` 的文件树与验收提交一致。候选包仍显示 `0.14.0`，正式版单独更新版本标识与文档。
+
+- **离线与 CI**　Windows 和 Linux 各运行 634 项 Python 回归，分别通过 612 项、跳过 22 项。跳过范围包括平台专属检查、未提供的宿主源码和依赖 Git 工作树的归档检查。Node 通过 101 项。模拟宿主桥检查了 360 和 1200 像素宽的中英文面板。[PR 检查](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48901561322) 的 8 项任务全部通过，含固定源码的 4.29.4 和 4.30.0 契约。
+- **宿主升级**　在 Linux 容器将 v0.13.0 更换为候选包并重启 AstrBot 4.30.0。插件注册成功，原配置值保留，宿主补充 `keep_recent_image_turns=2`。重启前后调用明细与每日用量表的行数一致，两份数据库完整性检查通过。
+- **官方 CLI**　使用已安装的候选代码和官方 CLI 1.5.29 运行无生成预检，获取 5 个模型。在隔离会话中使用合成图片测试首轮、追问和强制重建，累计完整校验次数依次为 1、1、2。追问复用同一客户端，回放 0 B。重建时本轮 48 B 加历史 445 B，发送文本共 493 B。
+- **会话池与工具**　单并发测试中暂停目录握手，原聊天保留客户端，查询收到 `BUSY`。另一轮聊天握手在租约释放前唤醒了等待者。合成 MCP 工具一次交接、执行和回填的验证使用较早的 `335e9dc`。这两类测试均在隔离会话执行。
+- **覆盖范围**　以上记录不涵盖原生 Windows 或 macOS 上的真实 CLI、真实 Dashboard 登录交互、外部聊天平台端到端消息和长期高并发运行。
 
 ## 交付报告
 

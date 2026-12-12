@@ -4,7 +4,7 @@
 
 Connect AstrBot to the official Google Antigravity CLI (`agy`) over ACP. The plugin uses the account signed in to the local CLI and does not require a separate API key, reverse proxy, or third-party relay.
 
-[Latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) · [Changelog (Chinese)](CHANGELOG.md) · [Troubleshooting (Chinese)](docs/troubleshooting.md)
+[Latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) · [Changelog](CHANGELOG.md) · [Troubleshooting (Chinese)](docs/troubleshooting.md)
 
 <p align="center">
   <img src="docs/assets/dashboard-en.png" width="100%" alt="Antigravity ACP dashboard in English, showing the environment and sign-in tab" />
@@ -30,6 +30,8 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 1. Install the [official CLI](https://antigravity.google/docs/getting-started) as the same OS user that runs AstrBot. Run `agy --version` and `agy acp --help` to confirm it is reachable. Windows requires the native `agy.exe`, not a `.cmd` or `.bat` wrapper. The plugin does not install or update the CLI for you.
 2. Upload the plugin package from the [latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) via AstrBot's plugin manager, then reload the plugin. You can also [install from source](README.md#quick-start).
 3. Open **Antigravity ACP → Initial setup** in AstrBot WebUI, or send `/agy setup` as an administrator. Use the language selector for English if needed. In **Environment & sign-in**, check the environment and complete official browser sign-in. If prompted for a callback code, paste it in the panel, never in a public chat. Under **Models**, choose **Add model**, select an available model, choose an effort and instance mode, then save. **Chat only** is a good first choice. Set the instance as the global default if you want AstrBot to route new chats to it.
+
+**Upgrading to [v0.15.0](CHANGELOG.md#01502026-12-12)** keeps your existing settings. Reload the plugin and send `/agy status` to check the version. Open Monitoring for session rebuilds and turn details, or go to Tool permissions → Instance capabilities to check a specific model.
 
 ### Configuration notes
 

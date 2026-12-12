@@ -2,6 +2,36 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.15.0（2026-12-12）
+
+### 中文
+
+- **长对话更稳定。** 查询模型列表优先复用最近 5 分钟的握手结果，不再挤掉已有聊天会话。争用最后一个并发名额时聊天优先。模型列表若提示 `BUSY`，稍后刷新即可。
+- **图片追问减少重复解码。** 在同一会话里追问时，已校验且未变化的历史图片可跳过重复解码。重建会话时，插件会重新校验实际需要回放的图片。历史图片链接不会被重复下载。
+- **上下文预算更准确。** `history_bytes` 按最终发送的 UTF-8 文本计算，包含斜杠命令转义、图片标注和临时上下文。空间不足时先裁剪最早的完整历史轮次。当前输入和必需内容仍超限时，会在发送前提示 `INPUT_LIMIT`。
+- **更容易排查会话重建。** 「运行监控」显示反复重建的主要原因和调整建议。调用明细分别列出本轮输入、历史回放和临时上下文的字节数。修复了首轮输入也被计入回放的问题。旧记录缺失的分项显示为未知。
+- **按实例查看工具能力。** 在「工具权限」中选择模型实例，即可核对图片输入、AstrBot MCP 工具、CLI 联网搜索和文本读取的配置。预览与全局策略分开展示，配置尚未同步时显示未知。
+
+**升级说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+。更新后重载插件即可，现有配置和默认权限保持不变。
+- 原生 Windows 仍不支持本地图片路径。「环境与认证」会提示改用内嵌 PNG/JPEG 或可访问的图片链接。
+- 如需回退，请保留配置和数据目录，重新安装 [v0.14.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.14.0) 并重载插件。
+
+### English
+
+- **More reliable long conversations.** Model lookups reuse handshake results for up to five minutes and no longer evict chat sessions. Chats take priority when the last concurrency slot is in use. If a model refresh returns `BUSY`, try again later.
+- **Less image processing on follow-ups.** A reused session can skip decoding unchanged images it has already validated. When rebuilding, the plugin revalidates the images selected for replay. It never downloads historical image URLs again.
+- **More accurate context limits.** `history_bytes` now counts the final UTF-8 text, including slash command escaping, image labels and transient context. The oldest complete turns are dropped first. If required content still exceeds the limit, the plugin reports `INPUT_LIMIT` before sending the request.
+- **Clearer session diagnostics.** Monitoring highlights recurring causes of session rebuilds and suggests adjustments. Turn details show separate byte counts for current input, history replay and transient context. First-turn input no longer counts as replay. Missing breakdowns in older records appear as unknown.
+- **Per-instance capability preview.** Select a model instance in Tool permissions to check image input, AstrBot MCP tools, CLI web search and text file access. The preview appears separately from global policy and shows unknown when settings are out of sync.
+
+**Upgrading**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. Reload the plugin after updating. Existing settings and default permissions carry over.
+- Native Windows still cannot use local image paths. Environment & sign-in suggests inline PNG/JPEG or an accessible image URL instead.
+- To roll back, keep your configuration and data directories, reinstall [v0.14.0](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.14.0) and reload the plugin.
+
 ## 0.14.0（2026-12-09）
 
 ### 中文
