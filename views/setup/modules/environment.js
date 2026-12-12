@@ -68,6 +68,11 @@ export function mountEnvironment({window, dom: {$, badge, dialogs, el, kvItem, s
 
     $("global-policy-summary").textContent = t("插件全局策略：思考 {0} · 工具 {1} · 识图 {2}", [t(effortLabels[data.global_effort]) || t("未知"), formatDiagBool(data.global_enable_tools, t("开启"), t("关闭")), formatDiagBool(data.global_enable_images, t("开启"), t("关闭"))]);
 
+    const localHint = $("local-image-hint");
+    localHint.hidden = data.environment.local_image_paths_supported !== false;
+    localHint.textContent = localHint.hidden ? ""
+      : t("当前运行环境不支持本地图片路径。配置 media_roots 也无法启用，请使用内嵌 PNG/JPEG 或可访问的图片链接。");
+
     const caps = r.advertised_capabilities;
     $("env-diag-list").replaceChildren(...[
       r.customizations_mode ? kvItem(t("组件模式"), r.customizations_mode) : null,

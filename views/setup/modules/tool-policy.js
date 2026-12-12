@@ -1,8 +1,17 @@
 import {getLanguage, t} from "./i18n.js";
 import {formatPanelError, isAuthDeniedError, parseBridgeError} from "./api.js";
-import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolRiskLabels, toolSourceSections} from "./formatters.js";
+import {activeLogin, toolCapabilityLabels, toolPolicyChoiceLabels, toolSourceSections} from "./formatters.js";
+import {mountToolPreview} from "./tool-preview.js";
 
-export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recover, toast}) {
+const toolNames = {
+  astrbot_mcp: "宿主提供的工具", read_file: "读取隔离工作区顶层文本文件", search_web: "联网搜索",
+  edit_file: "编辑文件", write_file: "写入文件", run_command: "执行终端命令",
+  read_url: "读取网页", execute_url: "执行网页操作", browser: "操作浏览器",
+};
+
+export function mountToolPolicy({Option, dom, store, api, recover, toast}) {
+  const {$, badge, el} = dom;
+  const renderPreview = mountToolPreview({Option, dom, store, isToolReloadRequired});
   let toolPolicyServer = null, toolPolicyDraft = {}, toolPolicyDirty = false, toolPolicySaving = false;
   let toolPolicyFeedback = {message: "", kind: ""}, toolPolicyRenderSig = "";
 
@@ -68,6 +77,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
   }
 
   function renderToolPolicy() {
+    renderPreview();
     const masterAlert = $("tool-policy-master-alert");
     const reloadAlert = $("tool-policy-reload-alert");
     const listEl = $("tool-policy-list");
@@ -178,33 +188,25 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         if (!editable && !rowReloadRequired) row.dataset.readonly = "true";
 
         const titleRow = el("div", "tool-row-title");
-        titleRow.append(el("strong", "", tool.purpose || tool.id || t("未命名工具")));
+        const knownName = Object.hasOwn(toolNames, tool.id) && toolNames[tool.id];
+        const name = knownName && (!tool.purpose || tool.purpose === knownName)
+          ? t(knownName) : tool.purpose || tool.id || t("未命名工具");
+        titleRow.append(el("strong", "", name));
         if (tool.id) titleRow.append(el("code", "", tool.id));
 
-        // 仅对可配置工具展示风险徽标；宿主管控与固定拒绝项保持精简
-        if (!isLockedDeny && tool.risk && tool.risk !== "host") {
-          const riskInfo = toolRiskLabels[tool.risk];
-          if (riskInfo) {
-            const riskBadge = el("span", "badge", t(riskInfo.text));
-            if (riskInfo.state) riskBadge.dataset.state = riskInfo.state;
-            titleRow.append(riskBadge);
-          } else {
-            titleRow.append(el("span", "badge", String(tool.risk)));
-          }
-        }
-
-        // 能力状态徽标（experimental / unverified / unsupported）
-        if (tool.capability && tool.capability !== "supported") {
+        // 待重载时优先显示切换方向。其余限制由能力标签和具体说明表达。
+        if (tool.capability && tool.capability !== "supported"
+          && !(tool.capability === "experimental" && rowReloadRequired && masterEnabled)) {
           const capInfo = toolCapabilityLabels[tool.capability] || {text: t("能力未知"), state: "warn"};
           const capBadge = el("span", "badge", t(capInfo.text));
           if (capInfo.state) capBadge.dataset.state = capInfo.state;
           titleRow.append(capBadge);
         }
 
-        // 生效状态徽标（固定拒绝项已有状态与右侧标签，不重复堆叠「未生效」）
+        // 全局开关不代表任何单个实例能调用工具。常态下开关本身已标明策略。
         let effText = "", effState = "";
         if (masterKnown && !masterEnabled) {
-          if (!isLockedDeny) {
+          if (tool.source === "mcp") {
             effText = t("未生效（总闸关闭）");
           }
         } else if (rowReloadRequired) {
@@ -212,11 +214,9 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
           const nextStateText = formatPendingTargetLabel(tool.policy, isSwitch);
           effText = t("{0} · 重载后{1}", [currentStateText, nextStateText]);
           effState = "warn";
-        } else if (tool.effective === true) {
-          effText = t("当前生效");
-          effState = "ready";
-        } else if (tool.effective === false && !isLockedDeny) {
-          effText = t("未生效");
+        } else if (masterEnabled && tool.source === "mcp" && tool.effective === true) {
+          effText = t("全局允许");
+          effState = "primary";
         }
         if (rowReloadRequired && (!masterKnown || masterEnabled)) {
           row.dataset.reloadPending = "true";
@@ -240,7 +240,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
           sw.type = "button";
           sw.setAttribute("role", "switch");
           sw.setAttribute("aria-checked", String(isOn));
-          sw.setAttribute("aria-label", t("{0}开关", [tool.purpose || tool.id]));
+          sw.setAttribute("aria-label", t("{0}开关", [name]));
           sw.disabled = toolPolicySaving || busy;
           const thumb = el("span", "tool-switch-thumb");
           thumb.setAttribute("aria-hidden", "true");
@@ -256,7 +256,7 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         } else if (editable) {
           const seg = el("div", "seg-group");
           seg.setAttribute("role", "group");
-          seg.setAttribute("aria-label", t("{0} 策略", [tool.purpose || tool.id]));
+          seg.setAttribute("aria-label", t("{0} 策略", [name]));
           tool.choices.forEach((choice) => {
             const btn = el("button", "seg-btn", t(toolPolicyChoiceLabels[choice]) || choice);
             btn.type = "button";
@@ -289,8 +289,8 @@ export function mountToolPolicy({Option, dom: {$, badge, el}, store, api, recove
         const limitationText = typeof tool.limitation === "string" ? tool.limitation.trim() : "";
         if (isPostObservation && tool.risk === "network") {
           const noteText = currentVal === "allow"
-            ? t("事后拦截：自动触发并计入工具调用次数，超限尽量中止，已发出请求无法撤回。")
-            : t("事后拦截：发现时请求可能已经发出，不能保证百分之百拦住；开启后计入工具调用次数。");
+            ? t("CLI 可自动联网搜索，计入工具调用次数。插件只能事后拦截，超限时尽量中止，已发出的请求无法撤回。")
+            : t("CLI 可能自动联网搜索。关闭时只能事后拦截，发现时请求可能已经发出。开启后计入工具调用次数。");
           row.append(el("div", "tool-risk-note", noteText));
         } else if (limitationText) {
           row.append(el("div", "tool-risk-note", limitationText));

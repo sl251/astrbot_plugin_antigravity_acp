@@ -77,6 +77,8 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 ## 会话复用与历史重写
 
+「运行监控」会给出近 24 小时最多 100 轮样本中重复出现的主要重建原因。先查看对应调用的当前输入、历史回放和临时上下文字节数。命令转义、图片标注和临时块也消耗 `history_bytes`。遇到 `INPUT_LIMIT` 时优先缩短当前输入或临时块。模型列表刷新报 `BUSY` 时，等待空位后重试即可，已有聊天无需重建。
+
 同会话、同模型/档位、人格和工具连续发送两条短文本，核对 `reused`、`history_relation`、`primary_reason`。反复 `history_rewrite` 时检查真实历史编辑、摘要替换和 `_no_save` 临时文本匹配；`no_identity` 先查宿主会话身份。上游缓存率和 ACP 复用率各有独立口径。见[复用机制](architecture.md#会话历史与防重放)。
 
 <a id="tool_context-after-tool"></a>
@@ -98,6 +100,7 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 - 工具总闸、实例模式、宿主 `tool_use` 与 `tool_choice` 分别核对。MCP 另查 ToolSet、身份和取消信号；原生工具可不带 MCP，但仍按版本、策略、当前会话和预算核验。保存权限后重载并读 `effective`。搜索关闭时的取消仅是事后观察。见[工具策略](api.md#工具策略)。
 - 选择性提前加载无预期效果时，重载后新建 ACP 会话，核对配置名称与 `tools/list` 条目。用相同的合成工具分别测试空配置和单个名称，观察直接调用或 `call_mcp_tool`，并记录 CLI 版本。[配置与实测](api.md#工具策略)
+- 原生 Windows 下本地路径不可用，请改用内嵌 PNG/JPEG 或可访问的图片链接。在 Linux 容器中，先核对「环境与认证」再将插件实际可见的落盘目录加入 `media_roots` 并重载。
 - 图片核对总闸、宿主 `image`、CLI 能力及文件格式。带图续轮遇到 `TOOL_HISTORY` 时，检查闭合交换是否位于尾部、图片标注与缓存段落是否逐一匹配，以及宿主预览是否截掉了缓存段落。报告仅收脱敏数量、来源类型和错误码。
 - iframe 复制在用户手势内尝试 Clipboard API，再同步 `execCommand("copy")`，失败则选中文本。HTTP 或 sandbox 下 Clipboard API 可能缺失，弹窗可能被宿主拦截。轮询勿重写未变化的输入值，避免折叠选区。
 

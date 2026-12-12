@@ -213,22 +213,36 @@
     </section>
 
     <!-- Tab 3：工具权限 -->
-    <section id="tab-tools" hidden>
+    <section id="tab-tools" class="monitor-stack" hidden>
+      <section class="card" aria-labelledby="tool-preview-heading">
+        <div class="card-head">
+          <div class="card-title">
+            <h2 id="tool-preview-heading" data-i18n="ui118">实例能力预览</h2>
+            <span id="tool-preview-mode" class="small"></span>
+          </div>
+          <div class="card-head-actions tool-preview-actions">
+            <label for="tool-preview-instance" class="visually-hidden" data-i18n="ui119">预览模型实例</label>
+            <select id="tool-preview-instance" class="select-sm" aria-describedby="tool-preview-mode tool-preview-hint"></select>
+            <button id="tool-policy-goto-models" class="btn btn-ghost btn-sm" type="button" data-i18n="ui58">实例模式 →</button>
+          </div>
+        </div>
+        <div class="card-body" role="status" aria-atomic="true">
+          <dl class="kv-list" id="tool-preview-capabilities" hidden></dl>
+          <p id="tool-preview-hint" class="hint-text" data-i18n="ui120">仅显示当前配置。实际能力取决于模型及 AstrBot 本轮提供的工具。</p>
+        </div>
+      </section>
       <section class="card" id="tool-policy-card" aria-labelledby="tool-policy-heading">
         <div class="card-head">
           <div class="card-title">
-            <h2 id="tool-policy-heading" data-i18n="ui55">工具权限</h2>
+            <h2 id="tool-policy-heading" data-i18n="ui55">全局工具策略</h2>
             <span id="tool-policy-master-badge" class="badge" data-i18n="ui56">状态未知</span>
             <span id="tool-policy-dirty-badge" class="badge" data-state="warn" hidden data-i18n="ui57">未保存</span>
-          </div>
-          <div class="card-head-actions">
-            <button id="tool-policy-goto-models" class="btn btn-ghost btn-sm" type="button" data-i18n="ui58">实例模式 →</button>
           </div>
         </div>
         <div class="card-body">
           <div id="tool-policy-master-alert" class="alert alert-warn" role="status" hidden></div>
           <div id="tool-policy-reload-alert" class="alert alert-warn" role="status" hidden></div>
-          <p id="tool-policy-intro" class="hint-text" data-i18n="ui59">内置工具默认拒绝，保存后需重载插件生效。</p>
+          <p id="tool-policy-intro" class="hint-text" data-i18n="ui59">AstrBot 负责审批宿主工具。CLI 内置工具默认关闭，修改会影响所有允许工具的实例，保存后请重载插件。</p>
           <div id="tool-policy-list" class="tool-policy-groups"></div>
           <div id="tool-policy-feedback" class="alert alert-error" role="alert" hidden></div>
           <div id="tool-policy-actions" class="tool-policy-actions" hidden>
@@ -259,6 +273,7 @@
             </div>
             <div id="facts" class="facts"></div>
             <p id="global-policy-summary" class="small"></p>
+            <p id="local-image-hint" class="hint-text" hidden></p>
             <p id="check-hint" class="hint-text" role="status"></p>
             <div class="card-actions">
               <button id="check" class="btn" type="button" disabled data-i18n="ui66">重新检测</button>

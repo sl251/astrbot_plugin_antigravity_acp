@@ -10,7 +10,7 @@ from .config import VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .failure_guard import ProbeLease
 from .host_compat import max_steps_notice
-from .media import prepare_media
+from .media import DeferredHistory, prepare_media
 from .messages import (
     ConversationInput,
     digest,
@@ -307,13 +307,14 @@ async def prepare_host_turn(
             raise AgyError(
                 "TOOL_CONTEXT", "工具调用需要宿主会话身份及 abort_signal 生命周期。"
             )
+        deferred = DeferredHistory() if key and not continuation and final_notice is None else None
         raw_contexts, parts = await await_or_abort(
             prepare_media(
                 raw_contexts,
                 prompt,
                 extra_user_content_parts,
                 image_urls,
-                provider.settings, cache=provider.image_fingerprints, scope=key,
+                provider.settings, cache=provider.image_fingerprints, scope=key, deferred=deferred,
             ),
             signal,
         )
@@ -380,6 +381,8 @@ async def prepare_host_turn(
             trusted_parts=kwargs.get("agy_context_parts"),
             reuse_mode=provider.settings.session_reuse_mode,
         )
+        if deferred is not None and deferred.sources:
+            request.load_history_images = deferred.load
         finalizing = final_notice is not None and (
             continuation or request.messages[-1]["content"] == final_notice
         )

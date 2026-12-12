@@ -27,6 +27,7 @@ from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
 from .login import LoginFlow
+from .media import local_image_paths_supported
 from .models import split_model_effort
 from .paths import plugin_data_root
 from .probe import probe
@@ -147,6 +148,7 @@ def environment(settings=None):
         "plugin_version": PLUGIN_VERSION,
         "host_version": _host_version(),
         "system": platform.system(), "python": platform.python_version(),
+        "local_image_paths_supported": local_image_paths_supported(),
         "container": container, "proxy_mode_note": "登录与对话共用插件代理设置",
         "discovery_hint": (
             "当前使用显式 command：仅检查配置的可执行文件，不自动回退到默认搜索。"

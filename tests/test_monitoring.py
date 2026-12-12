@@ -70,6 +70,21 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(inst.terminate)
         return inst
 
+    async def test_rebuild_summary_counts_each_sent_rebuild_once(self):
+        tracker = self.instance("health").runtime.telemetry
+        self.assertIsNone(tracker.monitor_summary()["rebuild_summary"])
+        for reasons, sent in [
+            (["cold_start"], True), (["no_identity"], True), ([], True),
+            (["pool_evicted"], False), (["pool_evicted"], True),
+            (["idle_expired", "system_changed"], True), (["idle_expired"], True),
+        ]:
+            meter = tracker.start_turn(provider="health", session_key_raw="s", model="m", mode="chat", effort="low")
+            meter.set_decision(reused=not reasons, reasons=reasons, history_relation="unknown")
+            meter.request_sent = sent
+            meter.finish(status="ok" if sent else "error")
+        self.assertEqual(tracker.monitor_summary()["rebuild_summary"],
+                         {"total": 3, "reason": "idle_expired", "count": 2})
+
     async def test_detailed_statistics_survive_runtime_and_store_restart(self):
         from agy_provider.telemetry import daily_snapshot, failure_snapshot, start_diagnostics, stop_diagnostics
 
@@ -191,7 +206,7 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(a["summary"]), {
                 "total_turns", "request_sent_turns", "success_turns", "failed_turns", "reuse_rate",
                 "cache_token_ratio", "unavailable_usage_turns", "reported_usage_turns",
-                "missing_cache_field_turns", "total_input_other", "total_input_cached", "total_output", "rebuild_reasons"})
+                "missing_cache_field_turns", "total_input_other", "total_input_cached", "total_output", "rebuild_reasons", "rebuild_summary"})
             self.assertEqual(a["summary"]["request_sent_turns"], 25)
             self.assertEqual(a["summary"]["unavailable_usage_turns"], 25)
             self.assertEqual(a["summary"]["failed_turns"], 25)
@@ -215,7 +230,8 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
                 "recorded_at", "model", "negotiated_model", "mode", "status", "error_code", "elapsed_ms",
                 "input_other", "input_cached", "output", "usage_status", "cache_fields_present",
                 "context_used", "context_window_size", "observed_at", "reused", "rebuild_reasons",
-                "prompt_bytes", "replay_bytes", "omitted_messages", "content_429_candidate",
+                "prompt_bytes", "replay_bytes", "current_bytes", "transient_wire_bytes",
+                "omitted_messages", "content_429_candidate",
                 "turn_id", "origin_turn_id", "logical_request_tag", "attempt", "cli_retry_attempt",
                 "chunk_seen", "body_seen", "body_streamed", "tool_handed_off", "tool_result_supplied",
                 "body_bytes", "thought_bytes", "stop_reason", "permission_denial_count",
@@ -397,7 +413,8 @@ class MonitoringTests(unittest.IsolatedAsyncioTestCase):
             "recorded_at", "model", "mode", "status", "error_code", "elapsed_ms",
             "input_other", "input_cached", "output", "usage_status", "cache_fields_present",
             "context_used", "context_window_size", "observed_at", "reused", "rebuild_reasons",
-            "prompt_bytes", "replay_bytes", "omitted_messages", "content_429_candidate",
+            "prompt_bytes", "replay_bytes", "current_bytes", "transient_wire_bytes",
+            "omitted_messages", "content_429_candidate",
             "negotiated_model", "turn_id", "origin_turn_id", "logical_request_tag",
             "attempt", "cli_retry_attempt", "chunk_seen", "body_seen", "body_streamed",
             "tool_handed_off", "tool_result_supplied", "body_bytes", "thought_bytes",

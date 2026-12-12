@@ -464,6 +464,40 @@ test("passed environment streamlines main hints and moves technical facts to adv
   assert.equal(diagTexts.some(t => t.includes("CLI 更新策略")), false);
 });
 
+test("local path limitations follow host support and a language change", async () => {
+  const data = base();
+  data.environment.local_image_paths_supported = false;
+  const ui = await boot(data);
+  assert.equal(ui.get("local-image-hint").hidden, false);
+  assert.match(ui.get("local-image-hint").textContent, /media_roots.*内嵌 PNG/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.match(ui.get("local-image-hint").textContent, /Local image paths.*inline PNG/);
+  data.environment.local_image_paths_supported = true;
+  ui.api.render(data);
+  assert.equal(ui.get("local-image-hint").hidden, true);
+});
+
+test("reuse hint shows only a recurring primary reason and never renders raw causes", async () => {
+  const ui = await boot();
+  const data = monitorPayload();
+  const summary = data.instances[0].summary;
+  const hint = () => collectNodes(ui.get("monitor-instances")).find(n => n.classList.contains("reuse-hint"));
+  summary.total_turns = 7;
+  summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /5 次会话重建中，3 次主因是空闲超时回收.*调高/);
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /3 of 5.*increasing the idle timeout/);
+  for (const [count, reason] of [[1, "pool_evicted"], [6, "idle_expired"], [3, "private-unknown"]]) {
+    summary.rebuild_summary = {total: 5, count, reason};
+    ui.api.renderMonitor(data);
+    assert.equal(hint(), undefined);
+  }
+});
+
 test("save feedback avoids redundant placeholder text and the page has no help popovers", async () => {
   const saved = base();
   saved.providers = [{id: "inst-1", model: "gemini-test", tools_mode: "chat", enabled: true}];
@@ -943,6 +977,112 @@ test("command_scope_warning shows warning alert when non-empty and hides when nu
 
   ui.api.render({...data, command_scope_warning: "   "});
   assert.equal(ui.get("command-scope-alert").hidden, true);
+});
+
+function previewFixture() {
+  const active = {
+    id: "tool-model", model: "Gemini", tools_mode: "inherit", enabled: true,
+    effective_tools: true, modalities: ["text", "tool_use", "image"], config_drifted: false, runtime_active: true,
+  };
+  return {
+    ...base(), global_enable_tools: true, global_enable_images: true,
+    providers: [active, {
+      ...active, id: "chat-model", is_default: true, tools_mode: "chat",
+      effective_tools: false, modalities: ["text", "image"],
+    }],
+    tool_policy: {
+      enable_tools: true, reload_required: false, tools: [
+        {id: "astrbot_mcp", source: "mcp", capability: "supported", choices: [], policy: "allow_once", effective: true},
+        {id: "read_file", source: "builtin", capability: "unverified", choices: ["deny"], policy: "deny", effective: false},
+        {id: "search_web", source: "builtin", risk: "network", capability: "experimental", choices: ["deny", "allow"],
+          policy: "allow", effective: true, reload_required: false, pre_execution_approval: false},
+      ],
+    },
+  };
+}
+
+const preview = ui => collectNodes(ui.get("tool-preview-capabilities")).filter(n => n.tag === "dd").map(n => n.textContent);
+
+test("instance preview respects chat mode, keeps drafts separate and follows polls, reloads and language changes", async () => {
+  const data = previewFixture();
+  const ui = await boot(data);
+  ui.get("tab-btn-tools").onclick();
+  const picker = ui.get("tool-preview-instance");
+  const mode = () => ui.get("tool-preview-mode").textContent;
+  assert.equal(picker.value, "chat-model");
+  assert.equal(mode(), "纯聊天");
+  assert.deepEqual(preview(ui), ["已启用", "关闭", "关闭", "关闭"]);
+  const switchNode = () => collectNodes(ui.get("tool-policy-list")).find(n => n.getAttribute?.("role") === "switch");
+  switchNode().click(); // A global draft must not change the loaded policy.
+  picker.value = "tool-model";
+  picker.onchange();
+  assert.equal(mode(), "跟随总闸");
+  assert.deepEqual(preview(ui), ["已启用", "取决于宿主", "允许", "未验证"]);
+  assert.equal(ui.requests.length, 0);
+  const option = picker.children[0];
+  ui.api.render(data);
+  assert.equal(picker.children[0], option);
+  assert.equal(switchNode().getAttribute("aria-checked"), "false");
+  assert.equal(picker.value, "tool-model");
+
+  const saved = {
+    ...data.tool_policy, reload_required: true,
+    tools: data.tool_policy.tools.map(row => row.id === "search_web"
+      ? {...row, policy: "deny", reload_required: true} : row),
+  };
+  ui.bridge.apiPost = async (path, body) => {
+    assert.equal(path, "setup/tool-policy");
+    assert.deepEqual({...body}, {csrf: "test-nonce", search_web: "deny"});
+    return saved;
+  };
+  await ui.api.saveToolPolicy();
+  assert.equal(preview(ui)[2], "允许（待重载）");
+  ui.get("language-select").value = "en-US";
+  ui.get("language-select").onchange();
+  assert.equal(picker.value, "tool-model");
+  assert.equal(mode(), "Use global tool switch");
+  assert.deepEqual(preview(ui), ["Enabled", "Depends on AstrBot", "Allow (reload pending)", "Unverified"]);
+  assert.equal(switchNode().getAttribute("aria-label"), "Web search switch");
+  assert.match(collectNodes(ui.get("tool-policy-list")).map(n => n.textContent).join(" "), /may already have been sent/);
+  ui.api.render({...data, providers: [data.providers[1]]});
+  assert.equal(picker.value, "chat-model");
+  assert.deepEqual(preview(ui), ["Enabled", "Off", "Off", "Off"]);
+  ui.api.render({...data, providers: []});
+  assert.equal(picker.disabled, true);
+  assert.equal(ui.get("tool-preview-capabilities").hidden, true);
+  assert.deepEqual(preview(ui), []);
+});
+
+test("instance preview avoids promising tools on unknown, disabled, unloaded or drifted instances and honors the global switch", async () => {
+  const data = previewFixture();
+  const ui = await boot(data);
+  const render = (changes, other = {}) => ui.api.render({
+    ...data, ...other, providers: [{...data.providers[0], tools_mode: "tools", ...changes}],
+  });
+  for (const [changes, label] of [
+    [{enabled: false}, "已停用"], [{runtime_active: false}, "实例未加载"],
+    [{config_drifted: true}, "需同步"], [{runtime_active: undefined}, "状态未知"],
+  ]) {
+    render(changes);
+    assert.equal(ui.get("tool-preview-mode").textContent, "工具模式 · " + label);
+    assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  }
+  render({config_drifted: true, tools_mode: "chat", effective_tools: false, modalities: ["text"]},
+    {global_enable_images: false});
+  assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  render({modalities: ["text"]});
+  assert.deepEqual(preview(ui), ["未知", "未知", "未知", "未知"]);
+  render({}, {tool_policy: undefined});
+  assert.deepEqual(preview(ui), ["已启用", "未知", "未知", "未知"]);
+  render({effective_tools: false, modalities: ["text"]}, {
+    global_enable_images: false, global_enable_tools: false, tool_policy: {...data.tool_policy, enable_tools: false},
+  });
+  assert.deepEqual(preview(ui), ["关闭", "关闭", "关闭", "关闭"]);
+  render({}, {tool_policy: {...data.tool_policy, reload_required: true, tools: [
+    {...data.tool_policy.tools[2], reload_required: true, effective: false},
+    {...data.tool_policy.tools[1], capability: "supported", policy: "allow_once", effective: true},
+  ]}});
+  assert.deepEqual(preview(ui), ["已启用", "未知", "关闭（待重载）", "单次允许"]);
 });
 
 test("tool policy renders dynamic backend tools, hides switches for unverified/unsupported tools, preserves draft on poll and save error, and sends csrf on save", async () => {
@@ -1482,8 +1622,9 @@ test("experimental search_web renders independent off-by-default switch, honest 
 
   // 实验性徽标 + 默认关闭的独立开关（role="switch"）
   assert.ok(searchTexts.includes("实验性"));
-  assert.ok(searchTexts.includes("联网风险"));
-  assert.ok(searchTexts.includes("未生效"));
+  assert.ok(searchTexts.includes("联网搜索"));
+  assert.ok(searchTexts.includes("关闭"));
+  assert.deepEqual(searchNodes.filter(n => n.className === "badge").map(n => n.textContent), ["实验性"]);
   const sw = searchNodes.find(n => n.tag === "button" && n.getAttribute("role") === "switch");
   assert.ok(sw);
   assert.equal(sw.getAttribute("aria-checked"), "false");
@@ -1492,7 +1633,7 @@ test("experimental search_web renders independent off-by-default switch, honest 
   const noteOff = searchNodes.find(n => n.className === "tool-risk-note")?.textContent || "";
   assert.match(noteOff, /事后拦截/);
   assert.match(noteOff, /请求可能已经发出/);
-  assert.match(noteOff, /不能保证百分之百/);
+  assert.match(noteOff, /关闭时只能事后拦截/);
   assert.match(noteOff, /工具调用次数/);
   for (const forbidden of ["已阻止", "执行前拒绝", "绝对安全", "post_observation", "tool_max_calls"]) {
     assert.equal(noteOff.includes(forbidden), false, `Search OFF copy must not contain "${forbidden}"`);
@@ -1566,11 +1707,12 @@ test("pending reload badges clearly distinguish on->off downgrade and off->on up
   assert.equal(searchRow.dataset.reloadPending, "true");
   assert.ok(searchBadges.some(b => b.textContent === "当前未生效 · 重载后开启" && b.dataset.state === "warn"));
 
-  // astrbot_mcp: 未变化的行仍正常显示绿色「当前生效」
+  // 未变化的 MCP 行仅说明全局允许，不能代表每个实例均能调用。
   const mcpRow = findRow("astrbot_mcp");
   const mcpBadges = collectNodes(mcpRow).filter(n => n.className === "badge");
   assert.equal(mcpRow.dataset.reloadPending, undefined);
-  assert.ok(mcpBadges.some(b => b.textContent === "当前生效" && b.dataset.state === "ready"));
+  assert.ok(mcpBadges.some(b => b.textContent === "全局允许" && b.dataset.state === "primary"));
+  assert.equal(mcpBadges.some(b => b.textContent === "当前生效"), false);
 
   // search_web: allow -> deny 与 read_file: deny -> allow_once 反向场景
   ui.api.render({
@@ -1879,6 +2021,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     reused: idx % 2 === 0,
     rebuild_reasons: idx % 2 === 0 ? [] : ["history_host_trim"],
     prompt_bytes: 2048,
+    current_bytes: idx % 2 === 0 ? 1920 : 896, transient_wire_bytes: 128,
     replay_bytes: idx % 2 === 0 ? 0 : 1024,
     omitted_messages: idx === 0 ? 2 : 0,
     body_bytes: 512,
@@ -1959,7 +2102,7 @@ test("collapsible turn history card defaults collapsed, fetches monitor/turns on
     .flatMap(r => collectNodes(r).map(n => n.textContent).filter(Boolean));
   assert.ok(detailTexts.includes("5,000")); // 1000 + 4000
   assert.ok(detailTexts.includes("5,250")); // 1000 + 4000 + 250
-  assert.ok(detailTexts.some(t => t.includes("裁剪 2 条")));
+  assert.ok(detailTexts.some(t => t.includes("本轮 1,920 B · 重放 0 B · 临时上下文 128 B · 裁剪 2 条")));
 
   // 翻到第 2 页看到第 21-25 条（含重启前 historical 标记）
   ui.get("turn-history-next").onclick();

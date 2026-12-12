@@ -114,12 +114,6 @@ export const toolPolicyChoiceLabels = {
   allow: "允许",
 };
 
-export const toolRiskLabels = {
-  high: {text: "高风险", state: "error"},
-  network: {text: "联网风险", state: "warn"},
-  host: {text: "宿主管控", state: "primary"},
-};
-
 export const toolCapabilityLabels = {
   supported: {text: "支持", state: "ready"},
   experimental: {text: "实验性", state: "warn"},

@@ -35,7 +35,8 @@ This is not a way to share a subscription, rotate accounts, bypass quotas, or im
 
 - **Proxy**: Set the plugin's `proxy_mode=custom` and `proxy_url` if the CLI cannot reach Google directly. This affects the AGY subprocess only. In Docker, use a proxy address reachable **from the container**, not the host's loopback address.
 - **Tools and images**: Enable `enable_tools` / `enable_images` here **and** `tool_use` / `image` on the AstrBot provider, then reload the plugin. Instance modes remain `chat`, `tools`, and `inherit`.
-- **Local attachments**: For images written to disk by other plugins, allow the host path via `media_roots`, then reload. The usual Docker path is `/AstrBot/data/temp`.
+- **Instance capabilities** in Tool permissions shows the loaded settings for one model instance. Global tool policy applies across tool-enabled instances. Even with web search disabled, the CLI may send a request before the plugin observes the call ([#100](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/100)).
+- **Local attachments** require platform support. On native Windows, use inline PNG/JPEG or an accessible image URL. Setting `media_roots` cannot enable local paths there. In Linux containers, add the actual image directory (usually `/AstrBot/data/temp`) to `media_roots` and reload.
 
 With tools enabled, list host tool names in `eager_mcp_tools` to load their full parameter definitions up front, or use `*` for all tools. Reload the plugin to apply the change. An empty list uses the CLI default. Selective loading was verified with AGY CLI 1.5.26.
 
@@ -47,9 +48,13 @@ To keep idle sessions longer or replay more history when rebuilding a session, a
 | History replay byte budget (`history_bytes`) | 4096–180224 bytes (up to 176 KiB) | 160000 bytes |
 | History image window (`keep_recent_image_turns`) | 0–8 turns | 2 turns |
 
-A full session pool can still evict older sessions early. On rebuild, replay prioritizes recent complete turns, and the byte budget includes the current text and the history wrapper. The cap is based on testing with AGY CLI 1.5.27, where larger requests lost text at the end. Larger replays can take longer and increase model input. The available context depends on the CLI and selected model.
+New chats can evict idle sessions when the pool is full. Model lookups reuse a handshake result for up to five minutes. If a refresh has no free slot, it can return `BUSY` to preserve existing chats.
 
-With image input enabled, a rebuilt session can replay local or inline images from the last N prior user messages. Text-only user messages also count toward the window. Images attached to tool results follow the tool continuation rules. Set the window to `0` to keep only image hashes in replayed history. The plugin never downloads historical URLs. Historical images have separate count, byte, and total time budgets. They are attached only if their labels fit after text history is selected. A reused native session keeps its context in the CLI.
+`history_bytes` limits the final UTF-8 text, including command escaping, history wrappers, image labels and transient context. Rebuilds prioritize the current input and recent complete turns. Required text that exceeds the budget returns `INPUT_LIMIT`. The cap is based on testing with AGY CLI 1.5.27, where larger requests lost text at the end. Larger replays can take longer and increase model input. The available context depends on the CLI and selected model.
+
+With image input enabled, a rebuilt session can replay local or inline images from the last N prior user messages. Text-only user messages also count toward the window. Images attached to tool results follow the tool continuation rules. Set the window to `0` to keep only image hashes in replayed history. The plugin never downloads historical URLs. Historical images have separate count, byte, and total time budgets. They are attached only if their labels fit after text history is selected. An unchanged, previously validated image can skip decoding on session reuse. Rebuilds revalidate the images selected for replay.
+
+Monitoring highlights recurring causes of session rebuilds. Turn details split prompt text into current input, history replay and transient context.
 
 > An environment allowlist passes user and runtime paths, proxy settings, and CA paths to the official CLI. Login, ACP, and quota checks also receive platform authentication context. The CLI receives the complete URL for authenticated proxies. In Docker, use a proxy and CA paths accessible inside the container. See [subprocess environment isolation](docs/security-hygiene.md#cli-子进程环境隔离) for details.
 

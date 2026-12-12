@@ -200,15 +200,20 @@ def validate_image(data: bytes, declared: str | None, settings) -> dict:
     return {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode()}
 
 
+def local_image_paths_supported() -> bool:
+    """Whether the running Python platform supports the required path operations."""
+    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
 def _local(source: str, settings, *, metadata_only=False):
     path = Path(source)
     if not path.is_absolute() or ".." in path.parts:
         raise _error("IMAGE_PATH", "图片须位于已授权媒体目录，不允许路径穿越。")
+    if not local_image_paths_supported():
+        raise _error("IMAGE_PATH", "此平台不支持本地图片路径，请改用内嵌 PNG/JPEG 或可访问的图片链接。")
     roots = [Path(root) for root in settings.media_roots]
     if not any(path.is_relative_to(root) and root.is_absolute() for root in roots):
         raise _error("IMAGE_PATH", "图片不在已授权媒体目录内。")
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
-        raise _error("IMAGE_PATH", "此平台没有安全的无符号链接媒体读取接口。")
     descriptor = None
     try:
         descriptor = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
@@ -487,6 +492,46 @@ def _inline_history_digest(encoded):
     return digest({"type": "image", "mimeType": mime, "data": encoded})
 
 
+class _UncachedHistory(Exception):
+    """At least one source needs validation to establish its canonical digest."""
+
+
+class DeferredHistory:
+    """Per-request references only. Never place paths or image data in ImageFingerprints."""
+
+    def __init__(self):
+        self.sources = {}
+        self.loader = None
+        self.remaining = 0.0
+
+    async def load(self, turns, slots):
+        """Revalidate selected attachments just before replay, newest turn first."""
+        if not self.sources or not slots or self.remaining <= 0:
+            return {}
+        self.loader.deadline = asyncio.get_running_loop().time() + self.remaining
+        loaded = {}
+        for parts in turns:
+            for part in parts:
+                if len(loaded) >= slots:
+                    return loaded
+                sha = part.get("image_sha256")
+                candidates = self.sources.pop(sha, None)
+                if not candidates:
+                    continue
+                # Prefer immutable inline data. A matching local path can change
+                # after preflight and must not displace a valid copy of the image.
+                sources = sorted(
+                    candidates.values(),
+                    key=lambda item: item[1] is None and not item[0].startswith("data:"),
+                )
+                for source in sources[:self.loader.settings.image_max_count * 4]:
+                    image = await self.loader.recent_block(*source, expected_sha=sha)
+                    if image["type"] == "image" and digest(image) == sha:
+                        loaded[sha] = image
+                        break
+        return loaded
+
+
 class _Images:
     def __init__(self, settings, cache, scope, *, deadline: float | None = None):
         self.settings = settings
@@ -496,6 +541,7 @@ class _Images:
         self.history = {}
         self.sources = {}
         self.unique = {}
+        self.deferred = None
         self.byte_count = 0
 
     async def block(self, source, declared=None):
@@ -505,7 +551,7 @@ class _Images:
         except TimeoutError:
             raise _error("IMAGE_TIMEOUT", "图片读取或校验超时。") from None
 
-    async def _block(self, source, declared):
+    async def _block(self, source, declared, *, expected_sha=None):
         if not self.settings.enable_images:
             raise _error("IMAGES_DISABLED", "图片输入尚未启用。")
         if not isinstance(source, str):
@@ -548,11 +594,15 @@ class _Images:
             if self.byte_count + len(data) > self.settings.image_max_bytes:
                 raise _error("IMAGE_BYTES", "图片总量超过字节预算。")
         block = await _worker(validate_image, data, declared, self.settings)
+        block_sha = digest(block)
+        if expected_sha is not None and block_sha != expected_sha:
+            # A changed source cannot use up the quota for another valid copy.
+            return {"type": "historical_image", "image_sha256": expected_sha}
         if is_new:
             self.byte_count += len(data)
             self.unique[identity] = block
         block = self.unique[identity]
-        self.cache.remember(cache_key, digest(block))
+        self.cache.remember(cache_key, block_sha)
         self.sources[key] = block
         return block
 
@@ -624,7 +674,7 @@ class _Images:
         self.history[key] = part
         return part
 
-    async def recent_block(self, source, declared=None):
+    async def recent_block(self, source, declared=None, *, expected_sha=None):
         """Best-effort loader for retained historical user turns; never hits remote URLs or fails the current turn."""
         if not isinstance(source, str):
             raise _error()
@@ -637,6 +687,22 @@ class _Images:
             return self.sources[key]
         if declared_norm is None and source.startswith(("http://", "https://")):
             return await self._historical_safe(source, declared)
+        if self.deferred is not None:
+            # Defer only when a previously verified identity is available in this
+            # conversation. A syntactic inline digest cannot prove canonicalization.
+            cache_key = self._key(source, declared_norm)
+            if declared_norm is None and not source.startswith("data:"):
+                try:
+                    async with asyncio.timeout_at(self.deadline):
+                        stamp = await _worker(_local, _local_source(source), self.settings, metadata_only=True)
+                except (TimeoutError, AgyError, OSError, ValueError):
+                    raise _UncachedHistory from None
+                cache_key = (cache_key, stamp)
+            sha = self.cache.entries.get(cache_key)
+            if sha is None:
+                raise _UncachedHistory
+            self.deferred.setdefault(sha, {})[cache_key] = (source, declared_norm)
+            return {"type": "historical_image", "image_sha256": sha}
         if (
             len(self.unique) >= self.settings.image_max_count
             or self.byte_count >= self.settings.image_max_bytes
@@ -651,7 +717,7 @@ class _Images:
             timeout_budget = min(timeout_budget, self.settings.image_timeout)
         try:
             async with asyncio.timeout(timeout_budget):
-                return await self._block(source, declared_norm)
+                return await self._block(source, declared_norm, expected_sha=expected_sha)
         except (TimeoutError, AgyError, OSError, ValueError):
             return await self._historical_safe(source, declared)
 
@@ -721,7 +787,10 @@ def _merge_parts(left, right):
     return left
 
 
-async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, cache=None, scope=None):
+async def prepare_media(
+    contexts, prompt, extra_parts, image_urls, settings, *, cache=None, scope=None,
+    deferred: DeferredHistory | None = None,
+):
     """Return copied contexts/extra parts with canonical ACP image blocks.
 
     The caller still owns text/history normalization. Content hashes include the
@@ -764,18 +833,31 @@ async def prepare_media(contexts, prompt, extra_parts, image_urls, settings, *, 
         scope,
         deadline=asyncio.get_running_loop().time() + settings.image_timeout,
     )
-    # Load retained historical turns newest-first on a separate budget so
-    # earlier history cannot starve current-turn images, and failures degrade
-    # gracefully to historical_image placeholders.
-    for index in sorted(retained_history_indices, reverse=True):
-        message = raw_list[index]
-        message["content"] = await history_images.parts(
-            message.get("content"),
-            allow_images=True,
-            historical=False,
-            best_effort=True,
-            dedupe=True,
-        )
+    async def retained_parts():
+        return {
+            index: await history_images.parts(
+                raw_list[index].get("content"), best_effort=True,
+            )
+            for index in sorted(retained_history_indices, reverse=True)
+        }
+
+    # Do not defer the last real user image in a tool continuation. The fallback
+    # to eager validation is all-or-nothing to preserve the newest-first budgets.
+    if deferred is not None and scope and cache.entries and raw_tail is None:
+        history_images.deferred = deferred.sources
+    try:
+        retained = await retained_parts()
+    except _UncachedHistory:
+        history_images.deferred = None
+        deferred.sources.clear()
+        retained = await retained_parts()
+    for index, content in retained.items():
+        raw_list[index]["content"] = content
+    history_images.deferred = None
+    # Freeze the replay allowance before processing current contexts or extras.
+    if deferred is not None and deferred.sources:
+        deferred.loader = history_images
+        deferred.remaining = history_images.deadline - asyncio.get_running_loop().time()
     for index, message in enumerate(raw_list):
         if index in retained_history_indices:
             continue

@@ -150,12 +150,14 @@ export function mountTurnHistory({window, Option, dom: {$, el}, store, api, read
       : t("未报告");
     addDetail(t("上下文窗口采样"), ctxText);
 
-    const promptText = Number.isFinite(turn.prompt_bytes) ? `${monitorCount(turn.prompt_bytes)} B` : t("未知");
-    const replayText = Number.isFinite(turn.replay_bytes) ? `${monitorCount(turn.replay_bytes)} B` : t("未知");
+    const bytes = value => Number.isSafeInteger(value) && value >= 0 ? monitorCount(value) + " B" : t("未知");
     const omitPart = Number.isFinite(turn.omitted_messages) && turn.omitted_messages > 0
       ? t(" · 裁剪 {0} 条", [monitorCount(turn.omitted_messages)])
       : "";
-    addDetail(t("发送 / 历史重放"), t("提示 {0} · 重放 {1}{2}", [promptText, replayText, omitPart]));
+    addDetail(t("发送文本"), t("共 {0} · 本轮 {1} · 重放 {2} · 临时上下文 {3}{4}", [
+      bytes(turn.prompt_bytes), bytes(turn.current_bytes),
+      bytes(turn.current_bytes == null ? null : turn.replay_bytes), bytes(turn.transient_wire_bytes), omitPart,
+    ]));
 
     const reasons = Array.isArray(turn.rebuild_reasons) && turn.rebuild_reasons.length
       ? turn.rebuild_reasons.map(r => t(rebuildReasonLabels[r]) || r).join("、")
