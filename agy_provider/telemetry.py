@@ -49,6 +49,7 @@ _PRIORITY_RANK = {reason: idx for idx, reason in enumerate(REBUILD_REASON_PRIORI
 
 _VALID_HISTORY_RELATIONS = {
     "exact",
+    "host_append",
     "host_trim",
     "rewrite",
     "append_gap",

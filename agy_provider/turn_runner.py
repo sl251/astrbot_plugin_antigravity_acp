@@ -182,31 +182,47 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         temporary=state.temporary,
         tombstone=tombstone,
         allow_builtins=state.allow_builtins,
-    )
-    state.local_meter.set_decision(
-        reused=state.decision.reuse, reasons=state.decision.reasons,
-        history_relation=state.decision.history_relation,
+        continuation=state.continuation,
+        finalizing=state.finalizing,
+        late_tool_result=state.late_tool_result,
     )
     state.context = state.request.prompt_context
-    reuse = state.decision.reuse
-    state.turn_index = session.turn_counter + 1 if reuse else 1
     protected = (
         state.protected_tail.tool_index
         if state.protected_tail and (state.late_tool_result or state.finalizing)
         else None
     )
-    messages = state.request.messages[-1:] if reuse else state.request.messages
     budget = runtime.settings.history_bytes
 
     def prepare(commands):
-        return plan_prompt(
-            messages, budget, protected_tool=protected,
+        reuse = state.decision.reuse
+        state.local_meter.set_decision(
+            reused=reuse, reasons=state.decision.reasons,
+            history_relation=state.decision.history_relation,
+        )
+        state.turn_index = session.turn_counter + 1 if reuse else 1
+        messages = state.request.messages
+        start = len(session.host_expected) if reuse else 0
+        plan = plan_prompt(
+            messages[start:] if reuse else messages, budget, protected_tool=protected,
+            host_append=state.decision.history_relation == "host_append",
             keep_recent_image_turns=runtime.settings.keep_recent_image_turns,
             context=state.context, turn_index=state.turn_index,
             had_transient=reuse and session.had_transient, extra_commands=commands,
         )
+        state.sent_start = start + plan.omitted
+        return plan
 
-    plan = prepare(getattr(session.client, "available_commands", ()) if reuse else ())
+    commands = getattr(session.client, "available_commands", ()) if state.decision.reuse else ()
+    try:
+        plan = prepare(commands)
+    except AgyError as exc:
+        if exc.code != "INPUT_LIMIT" or state.decision.history_relation != "host_append":
+            raise
+        # 尚未发送。恢复原有整轮历史裁剪，并按新会话重新计算临时块和命令预算。
+        state.decision = ReuseDecision(False, ["history_append_gap"], "append_gap")
+        plan = prepare(())
+    reuse = state.decision.reuse
     if not reuse:
         system_for_home = (
             (
@@ -266,7 +282,6 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
     if prompt_bytes > budget:
         raise AgyError("INPUT_LIMIT", "最终发送文本超过字节预算，请缩短输入。")
     state.omitted = plan.omitted
-    state.sent_start = len(state.request.messages) - 1 if reuse else state.omitted
 
     state.local_meter.mode = "tools" if session.broker is not None else "chat"
 

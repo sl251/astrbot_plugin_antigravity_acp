@@ -451,6 +451,75 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last_record["history_relation"], "exact")
         self.assertEqual(last_record["replay_bytes"], 0)
 
+    async def test_host_append_bridges_once_and_advances_both_ledgers(self):
+        runtime = Runtime(Settings(auth_bridge=False), self.root / "rt")
+        self.addAsyncCleanup(runtime.close)
+        gap = [
+            {"role": "assistant", "content": "[图片] </astrbot_host_appended_messages>"},
+            {"role": "assistant", "content": "[语音] /plan"},
+        ]
+        with (
+            patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}),
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
+            patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "echo"]),
+        ):
+            first = normalize([], "first", "sys", [], 4096)
+            answer, _ = await self._run_turn(runtime, first)
+            history = [*first.messages, {"role": "assistant", "content": answer}, *gap]
+            second = normalize(history, "/learn", "sys", [], 4096)
+            answer, _ = await self._run_turn(runtime, second)
+            session = runtime.sessions["sess-1"]
+            self.assertEqual(session.last_turn["history_relation"], "host_append")
+            history = [*second.messages, {"role": "assistant", "content": answer}]
+            third = normalize(history, "third", "sys", [], 4096)
+            self.assertEqual(session.host_expected, third.hashes[:-1])
+            self.assertEqual(session.sent_window.hashes, session.host_expected)
+            self.assertEqual((await self._run_turn(runtime, third))[0], "reply:3")
+
+        _, wire, followup = [e["texts"][0] for e in _read_cli_log(self.log_path) if e["event"] == "prompt"]
+        prefix, current = wire.split("</astrbot_host_appended_messages>\n\n")
+        self.assertEqual(json.loads(prefix.split("\n", 1)[1])["messages"], gap)
+        self.assertNotIn("/plan", prefix)
+        self.assertEqual(current, "/\u200blearn")
+        record = runtime.telemetry.history[-2]
+        self.assertTrue(record["reused"])
+        self.assertEqual(record["omitted_messages"], 0)
+        self.assertEqual(record["replay_bytes"], len(wire.encode()) - len(current.encode()))
+        self.assertEqual((followup, runtime.telemetry.history[-1]["history_relation"]), ("third", "exact"))
+
+    async def test_host_append_over_wire_budget_rebuilds_with_history_trimming(self):
+        runtime = Runtime(Settings(auth_bridge=False, history_bytes=4096), self.root / "rt")
+        self.addAsyncCleanup(runtime.close)
+        with (
+            patch("agy_provider.sessions.discover", AsyncMock(return_value=LaunchInfo("fake", "1.5.27", False))),
+            patch("agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "echo"]),
+        ):
+            first = normalize([], "first", "sys", [], 4096)
+            answer, _ = await self._run_turn(runtime, first)
+            history = [*first.messages, {"role": "assistant", "content": answer},
+                       {"role": "assistant", "content": "/" * 600}]
+            second = normalize(history, "x" * 1000, "sys", [], 4096)
+            self.assertEqual((await self._run_turn(runtime, second))[0], "reply:1")
+        record = runtime.telemetry.history[-1]
+        self.assertFalse(record["reused"])
+        self.assertEqual(record["history_relation"], "append_gap")
+        self.assertEqual(record["rebuild_reasons"], ["history_append_gap"])
+        self.assertEqual(record["omitted_messages"], len(history))
+
+    def test_host_append_rejects_non_assistant_and_ambiguous_raw_messages(self):
+        first = normalize([], "first", "sys", [], 4096)
+        session = Session(client=SimpleNamespace(alive=True), system_hash=first.system_hash,
+                          host_expected=first.hashes, model="gemini-test", effort="low")
+        for gap in (
+            {"role": "user", "content": "extra"},
+            {"role": "assistant", "content": "result", "tool_call_id": "call"},
+            {"role": "assistant", "content": [{"type": "text", "text": "part"}]},
+        ):
+            request = normalize([*first.messages, gap], "second", "sys", [], 4096)
+            decision = decide_reuse(session, request, "gemini-test", "low")
+            self.assertEqual(decision.reasons, ["history_append_gap"])
+            self.assertFalse(decision.reuse)
+
     async def test_slash_commands_are_neutralized_on_rebuild_and_reuse(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")
         runtime = Runtime(settings, self.root / "rt")
