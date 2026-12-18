@@ -2,6 +2,28 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.15.5（2026-12-19）
+
+### 中文
+
+- **支持宿主追加纯文本助手消息后的窄口会话复用与当轮桥接。** 当其他插件在原生会话之外发送主动消息，并在下次主回复前把纯文本 `assistant` 条目追加进宿主历史时，此前会触发 `history_append_gap` 导致原生会话整段重建、前缀缓存归零。现在在前缀一致、无其他重建原因、非恢复续轮且追加条目均为纯文本无工具字段（上限 8 条、正文合计 16 KiB UTF-8，保留 `[图片]`、`[语音]` 等文本标记）时，插件会保留原生会话并通过 `<astrbot_host_appended_messages>` 信封在当轮桥接给模型，下一轮自然回到 `exact` 复用；超限、超预算或含非纯文本/工具字段时仍保守退回重建。[#114](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/114)
+- **适配官方 AGY CLI 1.6.0 内置文件读取校验，并补齐多步工具证据回归测试与文档更新。** 将内置 `read_file` 工具校验支持更新至官方 CLI 1.6.0，补齐本轮证据材料与懒加载 MCP 调用回归测试，并同步刷新中英文接口、状态与测试文档。
+
+**升级说明**
+
+- 继续支持 AstrBot `>=4.29.4,<4.31` 和 Python 3.11+。更新后重载插件即可，现有配置、实例和默认权限保持不变；本次没有新增配置项。
+- 如需回退，保留配置和数据目录，重新安装 [v0.15.4](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.4) 并重载插件。
+
+### English
+
+- **Preserve native session reuse when the host appends plain-text assistant messages.** When another plugin sends proactive messages outside the native session and appends plain-text `assistant` entries into host history before the next main reply, the plugin previously triggered `history_append_gap`, rebuilding the native session and clearing upstream prefix cache. When the history prefix matches, no other rebuild reason applies, the turn is not a recovery continuation, and all appended entries are plain-text assistant messages without tool fields (up to 8 entries and 16 KiB UTF-8 total, preserving text markers such as `[图片]` and `[语音]`), the plugin now keeps the native session, bridges the appended tail via `<astrbot_host_appended_messages>` on that turn, and returns to `exact` reuse on the next turn; out-of-bounds, over-budget, non-plain, or tool-bearing tails still fall back conservatively to rebuild. [#114](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/114)
+- **Verify built-in `read_file` on official AGY CLI 1.6.0 and refresh regression tests and docs.** Extend verified built-in `read_file` support to CLI 1.6.0, add regression coverage for turn evidence materials and lazy MCP calls, and refresh documentation.
+
+**Upgrading**
+
+- AstrBot `>=4.29.4,<4.31` and Python 3.11+ remain supported. Reload the plugin after updating. Existing settings, instances and default permissions carry over; no new configuration options were added.
+- To roll back, keep your configuration and data directories, reinstall [v0.15.4](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.4) and reload the plugin.
+
 ## 0.15.4（2026-12-17）
 
 ### 中文
