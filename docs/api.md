@@ -120,6 +120,8 @@ GET `monitor/sessions?instance=...` 只接受一个 `instance` 参数，值取�
 | `last_turn` | 本代最后一次结算的 `reused/primary_reason/rebuild_reasons/history_relation/tool_handed_off/tool_result_supplied/fallback_allowed/fallback_reason`。尚无结算时为 `null`。fallback 字段只说明结算时的资格。 |
 | `can_rebuild`、`block_code` | 采样时可否退役及阻止码，写入时重新检查。 |
 
+`last_turn.history_relation` 取值为 `exact`、`host_append`、`host_trim`、`rewrite`、`append_gap` 或 `unknown`。`host_append` 表示宿主历史前缀完全匹配，复用原生会话并在当前用户输入前引用宿主已发送的纯文本助手消息。仅限普通用户轮，最多 8 条，正文合计不超过 16 KiB（UTF-8）。完整引用块计入 `replay_bytes`。追加内容不合规、转义后放不下 `history_bytes` 或另有重建原因时，保留 `append_gap` 并按原预算重建。
+
 POST `setup/session-rebuild` 仅接受 JSON 对象 `{csrf, instance, session_handle, confirm: true}`，拒绝缺失、额外或重复键，要求严格布尔确认和 1–256 字符的字符串句柄。请求体或实例标识格式不合规返回 `400 CONFIG`，CSRF 不匹配返回 `403 CSRF_EXPIRED`。清理成功返回 `200 {state: "retired", next_open: "on_request"}`，下一次正常消息才建立新会话。目标占用或退役中返回 `409 BUSY`，工具结果待回填和收尾待认领分别返回 `409 TOOL_RESULT_PENDING`、`409 FINALIZATION_PENDING`，配置未启用返回 `409 PROVIDER_INACTIVE`。句柄未通过格式（112 字符小写十六进制）、验签、有效期或代次校验，或实例失效时，返回 `404 SESSION_NOT_FOUND`。服务或 runtime 已关闭返回 `503 CLOSED`，本次清理失败返回 `503 CLEANUP_PENDING`，槽位保留待后台或停机重试。面板在冲突或失效时重新取样，写请求由管理员单次确认触发。[退役机制](architecture.md#单会话受控退役)
 
 ## 每日用量

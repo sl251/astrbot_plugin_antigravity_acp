@@ -4349,3 +4349,27 @@ test("traffic summary and redacted risk report handle old snapshots, missing fie
   row.pool.max_pending = "PRIVATE_LIMIT";
   assert.doesNotMatch(ui.api.buildDiagnosticReport(), /PRIVATE/);
 });
+
+test("会话列表区分 host_append 与 exact 复用文案（中英文）", async () => {
+  const rows = [
+    {last_turn: {reused: true, history_relation: "host_append", primary_reason: null, tool_handed_off: false}},
+    {last_turn: {reused: true, history_relation: "exact", primary_reason: null, tool_handed_off: false}},
+  ];
+  for (const [language, hostAppendLabel, exactLabel] of [
+    ["zh-CN", "最近一轮：已复用（宿主追加消息）", "最近一轮：已复用 · 工具："],
+    ["en-US", "Last turn: Reused with host-appended messages", "Last turn: Reused · Tools:"],
+  ]) {
+    const ui = await boot(base(), {
+      language,
+      apiGet: async ep => ep === "monitor/status" ? monitorPayload() : ep === "monitor/sessions"
+        ? sessionData("sample-handle", rows) : base(),
+    });
+    const toggle = sessionNodes(ui).find(n => n.tag === "button" && (n.textContent === "查看当前会话" || n.textContent === "View current sessions"));
+    assert.ok(toggle, `missing sessions toggle for ${language}`);
+    await toggle.onclick();
+    const texts = sessionNodes(ui).map(n => n.textContent);
+    assert.ok(texts.some(text => text.includes(hostAppendLabel)), `${language}: expected ${hostAppendLabel} in ${JSON.stringify(texts)}`);
+    assert.ok(texts.some(text => text.includes(exactLabel)), `${language}: expected ${exactLabel} in ${JSON.stringify(texts)}`);
+    ui.api.dispose();
+  }
+});

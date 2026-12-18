@@ -649,6 +649,7 @@ export const messages = {
   "查看当前会话": "View current sessions",
   "未知模型": "Model unknown",
   "已复用": "Reused",
+  "已复用（宿主追加消息）": "Reused with host-appended messages",
   "已交接": "Handed off",
   "未交接": "Not handed off",
   "已回填工具结果": "Tool results delivered",

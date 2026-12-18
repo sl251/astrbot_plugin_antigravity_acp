@@ -56,7 +56,8 @@ export function mountSessions({dom: {$, el}, store, api, recover}) {
       t("{0} · {1} 轮 · 空闲 {2}", [row.negotiated_model || t("未知模型"), monitorCount(row.completed_turns), idle]),
     );
     const turn = row.last_turn;
-    const reason = turn?.reused ? t("已复用") : t(rebuildReasonLabels[turn?.primary_reason]) || "未知";
+    const reuseLabel = turn?.history_relation === "host_append" ? t("已复用（宿主追加消息）") : t("已复用");
+    const reason = turn?.reused ? reuseLabel : t(rebuildReasonLabels[turn?.primary_reason]) || "未知";
     const handoff = turn?.tool_handed_off === true ? t("已交接") : turn?.tool_handed_off === false ? t("未交接") : "未知";
     const context = `${monitorCount(row.context?.context_used)} / ${monitorCount(row.context?.context_window_size)}`;
     details.append(summary, el("p", "small", t("上下文 {0} · 最近一轮：{1} · 工具：{2}", [context, reason, handoff])));
