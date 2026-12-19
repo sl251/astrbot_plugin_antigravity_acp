@@ -148,7 +148,7 @@ git diff --check
 - **会话池与工具**　单并发测试中暂停目录握手，原聊天保留客户端，查询收到 `BUSY`。另一轮聊天握手在租约释放前唤醒了等待者。合成 MCP 工具一次交接、执行和回填的验证使用较早的 `335e9dc`。这两类测试均在隔离会话执行。
 - **覆盖范围**　以上记录不涵盖原生 Windows 或 macOS 上的真实 CLI、真实 Dashboard 登录交互、外部聊天平台端到端消息和长期高并发运行。
 
-### v0.15.1 至 v0.15.4 与本基线的新增证据
+### v0.15.1 至 v0.15.6 的新增证据
 
 下表区分发布记录、离线回归与真实 CLI 探针，不将较晚合入同版本主线的补丁视为发布包已包含。未列出的线上场景不视为通过。
 
@@ -160,6 +160,9 @@ git diff --check
 | v0.15.4 / [PR #108](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/108) | PR 记录验证宿主重建后的临时块不污染历史并保持真实演变的重建边界。 | PR 未覆盖报告方的真实 Windows、AstrBot 4.30.5、CLI 1.5.32 组合。 |
 | [PR #111](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/111) | 离线回归覆盖当轮取证材料及无参懒加载 MCP 工具的调用和回填。 | 未以该记录作为 #110 报告环境端到端通过的依据。 |
 | [PR #112](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/112) | Linux、CLI 1.6.0 隔离探针读取合成文本：一次事前授权、一次工具调用、正常结束。宿主热重载后的策略仍为拒绝。 | 不代表原生 Windows/macOS、其他 CLI 版本或聊天链路已验证。 |
+| v0.15.5 / [PR #115](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/115) | 宿主追加纯文本助手消息时的会话复用与超限重建见 [#114 回归](../tests/test_issue114_host_append.py)。 | 其他插件实际改写的历史仍需逐例核对。 |
+| v0.15.6 / [PR #117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117) | `python -m unittest tests.test_issue38_permissions -k search` 覆盖域名、搜索类型、参数一致性和预算。 | 离线测试未发起真实搜索。 |
+| v0.15.6 / [PR #118](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/118) | `python -m unittest tests.test_mcp_permissions tests.test_tool_pipeline -k bare` 覆盖裸名通知、显式直调权限、工具移除与 MCP relay 回填。 | 未在 #116 报告环境联测。仅凭裸名申请权限仍会被拒绝。 |
 
 ## 交付报告
 

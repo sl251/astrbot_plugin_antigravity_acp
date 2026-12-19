@@ -69,6 +69,8 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 | `search_web` | 实验性。CLI 自动执行，关闭时（包括 `enable_tools=false` 或 `agy_tools_mode=chat` 的默认 agent 纯聊天路径）均依赖模型护栏与事后观测中止，发现时联网请求可能已发出。开启时每个新调用在通知后计入次数预算，超预算中止当前轮。策略行显示 `pre_execution_approval=false`、`enforcement="post_observation"`。预算无法保证实际联网次数。 |
 | 固定拒绝 | 终端、写/改文件、网页读取/执行、浏览器、CLI 调度、子代理及工作流等。保持未知调用拒绝；以 [BUILTIN_SPECS](../agy_provider/builtin_tools.py) 为准。 |
 
+`search_web` 的调用参数只支持普通网页搜索。必填的 `query` 须为非空白字符串，最多 4096 个字符，不能含控制字符或代理码点。可选的 `domain` 须为含点的合法主机名（如 `example.com`），不能带协议、端口或路径。`search_type` 可省略或取 `"web"`。其他字段和搜索类型会导致当前轮中止。同一次调用中重复上报的参数须一致。
+
 两项可选原生工具都需要 `enable_tools`，受 `agy_tools_mode` 和 `tool_choice` 限制，可在没有宿主 MCP 时独立激活。MCP、读取和搜索共享本轮 `tool_max_calls`。预算及超时配置以 [schema](../_conf_schema.json) 为准。CLI 调查仅用于[追溯实测证据](issue41-builtin-tools-probe.md)。
 
 `eager_mcp_tools` 在 AstrBot 的插件配置中保存，重载后应用。填写宿主工具名或 MCP 暴露名，也可填 `["*"]` 为当前可用的全部工具启用提前加载。省略或填 `[]` 时沿用 CLI 默认加载方式。选择性加载已在官方 AGY CLI 1.5.26 的 ACP 会话中验证。[配置定义](../_conf_schema.json) · [实测记录](testing.md#v0130-宿主工具与额度回归)

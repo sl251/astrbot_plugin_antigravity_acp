@@ -67,6 +67,10 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 合法 MCP 被拒时核对活跃 prompt、名称/ID/状态、唯一 `allow_once` 与终态时序。终态后、过期、重复、跨会话、未知工具及永久许可（`allow_always`）继续拒绝。已许可却无 `tools/call` 查 CLI/relay；到宿主后查原始 schema、预算、审批和回填。本轮尚无正文、工具执行及交接时，已识别的内置拒止可由 Provider 本地提示结束；只有搜索通知文案提示请求可能已发出。见[工具策略](api.md#工具策略)。
 
+若直调通知只带工具名（[#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116)），先区分通知与权限请求。自 v0.15.6 起，`tool_call` 通知可以省略 `mcp_astrbot_`，但名称须与当前清单下发的 wire 名完全一致。CLI 内置名、`mcp_` 前缀和 `call_mcp_tool` 仍按原规则处理。后续直调的 `session/request_permission` 仍须带 `mcp_astrbot_` 前缀。排查时可报告失败阶段、名称格式、调用 ID 和参数是否一致，无需公开实际工具名、参数值或对话正文。
+
+若开启联网搜索后仍中止，检查 `search_web` 的 [参数和预算](api.md#工具策略)。自 v0.15.6 起可选填域名和 `search_type="web"`。媒体搜索、额外字段或同次调用中途改参仍会中止。CLI 可能已发出请求。
+
 若名称为 `call_mcp_tool`，先检查服务名为 `astrbot`，目标工具仍在当前轮清单内，再核对观察帧与权限请求的调用 ID 和参数。无参数工具仍报 `TOOL_ARGUMENTS` 时，检查实际插件版本和原始 schema 的必填项。复现使用合成工具及参数。[权限与 schema](architecture.md#mcp-的两层权限与两份-schema)
 
 ## TOOL_ARGUMENTS 与 #13

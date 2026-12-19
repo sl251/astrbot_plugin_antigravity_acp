@@ -1,11 +1,14 @@
 # 计划与历史资料状态索引
 
-当前审计基线为 [v0.15.4（2026-12-17）](../CHANGELOG.md#01542026-12-17)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
+当前审计基线为 [v0.15.6（2026-12-20）](../CHANGELOG.md#01562026-12-20)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
 | Issue / PR | 已实现 | 已验证与仍缺证据 |
 | --- | --- | --- |
+| [#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116) / [PR #118](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/118) | v0.15.6 兼容已登记宿主工具的裸名通知 | 模拟 CLI 与真实 MCP relay 覆盖带前缀的权限申请和结果回填。报告环境尚待联测。 |
+| [PR #117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117) | v0.15.6 兼容网页搜索的域名与搜索类型参数 | 离线测试覆盖合法参数、跨帧一致性和次数预算。搜索仍受事后观测限制。 |
+| [PR #115](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/115) | v0.15.5 支持宿主追加少量纯文本助手消息后复用会话 | [离线回归](../tests/test_issue114_host_append.py)覆盖复用及超限重建。 |
 | [PR #103](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/103) | v0.15.1 工具图片预览标签 | AstrBot 4.30 拼图与缩放标签的正反例、历史回填定向测试见 PR；不代表已验证真实工具返图。 |
 | [Issue #104](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/104) | v0.15.2 地区限制、账号风险与首次使用确认 | 发布行为见变更日志；本记录未独立复验线上受限账号。 |
 | [Issue #105](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/105) | v0.15.3 Windows 钥匙串额度快照 | 源码与离线断言可核对；未取得约定版本的原生 Windows 钥匙串实机验收记录。 |

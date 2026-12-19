@@ -2,6 +2,22 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.15.6（2026-12-20）
+
+### 中文
+
+- **修复宿主工具偶发的权限误报。** 当 AGY 在调用通知中省略 `mcp_astrbot_` 前缀时，插件可识别当前工具清单中精确匹配的非保留名称。后续权限请求仍须明确标识 MCP，宿主审批和参数校验保持不变。[#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116)
+- **修复带域名筛选的网页搜索被中止的问题。** 已启用实验性 `search_web` 的用户可以继续使用带合法 `domain` 或 `search_type="web"` 的普通网页搜索。联网搜索默认关闭，仍不支持图片、视频搜索。[#117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117)
+
+升级无需修改配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.15.5](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.5) 并重载。
+
+### English
+
+- **Fixed intermittent permission errors on host tool notifications.** When AGY omits the `mcp_astrbot_` prefix in a notification, the plugin accepts an exact, non-reserved name from the active tool list. Permission requests still require explicit MCP identification. Host approval and argument validation are unchanged. [#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116)
+- **Fixed interrupted web searches with domain filters.** Experimental `search_web` now accepts valid `domain` and `search_type="web"` options for ordinary web searches. Search remains off by default. Image and video searches remain unsupported. [#117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117)
+
+No configuration changes are needed. Reload the plugin and run `/agy status` to check the version. To roll back, keep your configuration and data directory, reinstall [v0.15.5](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.5), and reload.
+
 ## 0.15.5（2026-12-19）
 
 ### 中文
