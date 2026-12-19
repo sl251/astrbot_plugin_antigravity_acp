@@ -607,6 +607,17 @@ class ToolBroker:
         if previous and raw_name is not None and (raw_name == CALL_MCP_TOOL_NAME) != previous_wrapped:
             raise AgyError("TOOL_PROTOCOL", "工具通知包装形式发生变化。")
         name = self.snapshot.notification_name(raw_name, update)
+        # 部分 CLI 通知只带 wire 名。仅在观察阶段精确匹配，权限请求仍须显式标识 MCP。
+        # 内置工具已在上方分流，保留包装名和整个 mcp_ 命名空间，避免无效帧回退。
+        if (name is None and isinstance(raw_name, str)
+                and raw_name != CALL_MCP_TOOL_NAME and not raw_name.startswith("mcp_")):
+            # 已交接的工具可能在结果回填时被移除，仍允许同一 ID 收到结束通知。
+            snapshot = self.snapshot if previous else self.active_snapshot
+            name = snapshot.to_host.get(raw_name)
+            if name is not None and any(
+                not isinstance(update[k], dict) for k in ("args", "rawInput") if k in update
+            ):
+                raise AgyError("TOOL_PROTOCOL", "工具通知参数必须为对象。")
         if (
             name is None
             and raw_name == CALL_MCP_TOOL_NAME

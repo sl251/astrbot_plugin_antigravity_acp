@@ -52,7 +52,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def prepare_tool_runner(
         self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False,
-        step=None, finish_run=None, lazy_no_args=None, **settings,
+        step=None, finish_run=None, lazy_no_args=None, bare_notification=False, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -82,6 +82,8 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
             launch.tools_modes.append(tools_active)
             if tools_active:
                 args = ["--lazy-no-args", lazy_no_args] if lazy_no_args else []
+                if bare_notification:
+                    args = ["--bare-notification"]
                 return [sys.executable, str(fixtures / "fake_tool_cli.py"), *args]
             return [sys.executable, str(fixtures / "fake_cli.py"), "echo"]
 
@@ -665,6 +667,14 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cli_events(log, "tool_result")[0]["types"], ["text"])
         self.assertEqual(fallback.calls, 0)
         self.assertEqual(launches.call_count, 1)
+
+    async def test_bare_notification_then_explicit_mcp_permission_and_host_result(self):
+        runner, _, fallback, launches, _ = await self.prepare_tool_runner(bare_notification=True)
+        await self.append_text_result(runner)
+        final = (await self.run_step(runner))[-1]
+        self.assertEqual(final.completion_text, "second result")
+        self.assertEqual(launches.call_count, 1)
+        self.assertEqual(fallback.calls, 0)
 
     async def test_self_removed_tool_result_resumes_and_blocks_queued_and_fresh_calls(self):
         with self.tool_cli(), patch.dict(os.environ, {"AGY_TEST_REPEAT_REMOVED_TOOL": "1"}):
