@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .errors import AgyError
 from .process import cli_version
+from .schema_formats import validate_format_value
 
 VERIFIED_READ_VERSIONS = frozenset({"1.5.17", "1.5.18", "1.6.0"})
 SEARCH_ABORTED_NOTICE = "检测到 CLI 联网搜索，已中止本轮；该搜索请求可能已经发出。"
@@ -20,6 +21,8 @@ _READ_INT_BOUNDS = {
     "ByteOffset": (0, 100_000_000),
 }
 _READ_ALL_ARGS = frozenset({"Path", *_READ_INT_BOUNDS})
+_SEARCH_ALL_ARGS = frozenset({"query", "domain", "search_type"})
+_SEARCH_QUERY_LIMIT = 4096  # 插件侧字符上限
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,23 @@ def tool_policy(settings, saved_read, supported, saved_search="deny"):
         rows.append(row)
     return {"enable_tools": settings.enable_tools,
             "reload_required": any(row["reload_required"] for row in rows), "tools": rows}
+
+
+def valid_search_args(args: object) -> bool:
+    """仅接受普通网页搜索。媒体搜索会额外验证链接并获取预览。"""
+    if not isinstance(args, dict) or not args.keys() <= _SEARCH_ALL_ARGS:
+        return False
+    query = args.get("query")
+    if (not isinstance(query, str) or len(query) > _SEARCH_QUERY_LIMIT or not query.strip()
+            or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", query)):
+        return False
+    if args.get("search_type", "web") != "web":
+        return False
+    if "domain" not in args:
+        return True
+    domain = args["domain"]
+    return (isinstance(domain, str) and "." in domain
+            and validate_format_value(domain, "hostname", format_assertion=True))
 
 
 def _valid_read_args(args: object) -> bool:

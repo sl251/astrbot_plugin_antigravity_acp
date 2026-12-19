@@ -20,6 +20,7 @@ from .builtin_tools import (
     is_known_builtin,
     read_args_digest,
     read_target,
+    valid_search_args,
 )
 from .config import Settings
 from .bridge_transport import BridgeTransport, TOKEN_ENV
@@ -561,18 +562,19 @@ class ToolBroker:
                     or update.get("name", "search_web") != "search_web"
                     or update.get("kind", "search") != "search"
                     or self.search_calls[ident] != "in_progress"
-                    or status not in ("in_progress", "completed", "failed")
-                    or ("rawInput" in update and digest(update["rawInput"]) != self.search_args[ident])
-                    or ("args" in update and digest(update["args"]) != self.search_args[ident])):
+                    or status not in ("in_progress", "completed", "failed")):
                 raise BuiltinDenied(message=SEARCH_ABORTED_NOTICE)
+            for key in ("rawInput", "args"):
+                if key in update and (not valid_search_args(update[key])
+                                      or digest(update[key]) != self.search_args[ident]):
+                    raise BuiltinDenied(message=SEARCH_ABORTED_NOTICE)
             self.search_calls[ident] = status
             return
 
         args = update.get("rawInput")
         if (update.get("sessionUpdate") != "tool_call" or update.get("kind") != "search"
                 or status != "in_progress" or ident in self.search_seen
-                or not isinstance(args, dict) or set(args) != {"query"}
-                or not isinstance(args["query"], str) or update.get("args", args) != args):
+                or not valid_search_args(args) or update.get("args", args) != args):
             raise BuiltinDenied()
         over_budget = (max(self.count, self.observed_count) >= self.settings.tool_max_calls
                        or len(self.search_seen) >= MAX_SESSION_CALLS)

@@ -11,11 +11,17 @@ from unittest.mock import AsyncMock, patch
 
 from tests.fixture_env import fake_cli_controls
 
-from agy_provider.builtin_tools import BuiltinDenied, read_target, supports_read
+from agy_provider.builtin_tools import (
+    SEARCH_ABORTED_NOTICE,
+    BuiltinDenied,
+    read_target,
+    supports_read,
+    valid_search_args,
+)
 from agy_provider.errors import AgyError
 from agy_provider.config import Settings
 from agy_provider.process import make_home
-from agy_provider.tools import ToolBroker, ToolSnapshot
+from agy_provider.tools import MAX_SESSION_CALLS, ToolBroker, ToolSnapshot
 from agy_provider.transport import AcpClient
 from tests.test_tools_mode import _load_provider_module, _tool
 
@@ -152,8 +158,12 @@ class SearchPermissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_search_requires_opt_in_and_only_recognizes_exact_builtin(self):
         for broker in (self.make_broker(builtin_search_web="deny"), self.make_broker(enable_tools=False)):
-            with self.assertRaises(BuiltinDenied):
-                broker.observe(self.search())
+            for extra in ({}, {"domain": "ai.google.dev"}):
+                args = {"query": "test", **extra}
+                with self.assertRaises(BuiltinDenied) as caught:
+                    broker.observe(self.search(rawInput=args, args=args))
+                self.assertEqual(caught.exception.user_notice, SEARCH_ABORTED_NOTICE)
+                self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
             self.assertEqual(broker.count, 0)
         broker = self.make_broker()
         for changes in ({"name": "browser"}, {"name": "read_url"}, {"name": "execute_url"},
@@ -164,6 +174,79 @@ class SearchPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(broker.count, 0)
         with self.assertRaisesRegex(AgyError, "CONFIG"):
             Settings.from_dict({"builtin_search_web": True})
+
+    def test_search_args_allow_only_web_filters(self):
+        self.assertTrue(valid_search_args({"query": "x" * 4096}))
+        self.assertTrue(valid_search_args({"query": "x", "search_type": "web"}))
+        for extra in ({"search_type": "image"}, {"search_type": "video"}, {"search_type": None},
+                      {"search_type": []}, {"count": 1}, {"country_code": "US"}):
+            with self.subTest(extra=extra):
+                self.assertFalse(valid_search_args({"query": "x", **extra}))
+
+    def test_search_domain_updates_charge_once_and_preserve_session_ledger(self):
+        for domain in ("ai.google.dev", "antigravity.google"):
+            with self.subTest(domain=domain):
+                broker = self.make_broker()
+                args = {"domain": domain, "query": "示例"}
+                call = self.search(rawInput=args, args=dict(args))
+                broker.observe(call)
+                update = {"toolCallId": "search-1", "sessionUpdate": "tool_call_update",
+                          "rawInput": {"query": "示例", "domain": domain}, "args": args}
+                broker.observe(dict(update, status="in_progress"))
+                broker.observe(dict(update, status="completed"))
+                self.assertEqual(broker.search_calls, {"search-1": "completed"})
+                self.assertEqual(broker.search_seen, {"search-1"})
+                self.assertEqual(broker.count, 1)
+                self.assertNotIn(domain, broker.search_args["search-1"])
+                with self.assertRaises(BuiltinDenied):
+                    broker.observe(dict(update, status="failed"))
+                broker.end_turn()
+                broker.begin_turn()
+                with self.assertRaises(BuiltinDenied):
+                    broker.observe(call)
+                self.assertEqual(broker.count, 0)
+
+    def test_search_domain_respects_session_budget(self):
+        broker = self.make_broker()
+        broker.search_seen.update(str(i) for i in range(MAX_SESSION_CALLS))
+        args = {"query": "test", "domain": "ai.google.dev"}
+        with self.assertRaisesRegex(BuiltinDenied, "TOOL_BUDGET"):
+            broker.observe(self.search(rawInput=args, args=args))
+        self.assertEqual(broker.count, 1)
+        self.assertNotIn("search-1", broker.search_seen)
+
+    def test_search_rejects_invalid_arguments_before_recording(self):
+        broker = self.make_broker()
+        invalid = [
+            None, [], {}, {"domain": "ai.google.dev"},
+            {"query": "x", "url": "https://example.org"}, {"query": "x", "cmd": "test"},
+            *({"query": value} for value in (None, 1, True, [], {}, "", "  ", "x" * 4097, "x\x00", "\ud800")),
+            *({"query": "x", "domain": value} for value in (
+                None, 1, True, [], {}, "", " ", "ai.google.dev\n", "ai..dev", "-bad.dev",
+                "https://ai.google.dev", "ai.google.dev/path", "a" * 64 + ".dev", "dev", "127.0.0.1",
+            )),
+        ]
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(BuiltinDenied):
+                broker.observe(self.search(rawInput=args, args=args))
+        self.assertEqual(broker.count, 0)
+        self.assertFalse(broker.search_seen)
+
+    def test_search_domain_must_match_across_both_argument_fields_and_frames(self):
+        broker = self.make_broker()
+        args = {"query": "test", "domain": "ai.google.dev"}
+        changed = dict(args, domain="antigravity.google")
+        with self.assertRaises(BuiltinDenied):
+            broker.observe(self.search(rawInput=args, args=changed))
+        broker.observe(self.search(rawInput=args, args=args))
+        update = {"toolCallId": "search-1", "sessionUpdate": "tool_call_update", "status": "completed"}
+        for key in ("rawInput", "args"):
+            for bad in (changed, {"query": "test"}, dict(args, cmd="test"), dict(args, domain=[]),
+                        dict(args, query="\ud800"), dict(args, search_type="web")):
+                with self.subTest(key=key, bad=bad), self.assertRaises(BuiltinDenied):
+                    broker.observe({**update, key: bad})
+        self.assertEqual(broker.search_calls["search-1"], "in_progress")
+        self.assertEqual(broker.count, 1)
 
     async def test_search_updates_count_once_and_never_get_permission(self):
         broker = self.make_broker()
