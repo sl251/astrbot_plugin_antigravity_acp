@@ -12,12 +12,12 @@ from agy_provider.transport import AcpClient, PermissionDenial
 
 
 class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
-    def client(self):
+    def client(self, names=("echo", "other")):
         settings = Settings(auth_bridge=False, enable_tools=True)
         snapshot = ToolSnapshot(SimpleNamespace(tools=[
             SimpleNamespace(name=name, active=True, description=name,
                             parameters={"type": "object", "properties": {}})
-            for name in ("echo", "other")
+            for name in names
         ]))
         broker = ToolBroker(snapshot, settings)
         broker.session_id = "session"
@@ -62,6 +62,62 @@ class McpPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(broker.ready.empty())
         # A repeated CLI approval does not become a persistent grant.
         self.assertEqual(await self.outcome(client, self.permission()), {"outcome": "cancelled"})
+
+    async def test_bare_wire_notification_does_not_grant_bare_permissions(self):
+        client, broker = self.client(("echo", "custom.tool"))
+        wire = broker.snapshot.to_wire["custom.tool"]
+        args = {"value": "test"}
+        client._on_update({"sessionId": "session", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "bare", "name": wire, "args": args,
+        }})
+        self.assertEqual(broker.notifications["bare"][:2], ("custom.tool", "in_progress"))
+        self.assertTrue(broker.ready.empty())
+        request = self.permission()
+        call = request["params"]["toolCall"]
+        call.update(toolCallId="bare", name=wire, rawInput=args)
+        self.assertEqual(await self.outcome(client, request), {"outcome": "cancelled"})
+        call.update(name="mcp_astrbot_" + wire, rawInput={"value": "changed"})
+        self.assertEqual(await self.outcome(client, request), {"outcome": "cancelled"})
+        call.update(rawInput=args)
+        self.assertEqual(await self.outcome(client, request), {"outcome": "selected", "optionId": "once-17"})
+        broker.observe({"sessionUpdate": "tool_call_update", "toolCallId": "bare",
+                        "name": wire, "status": "completed"})
+        self.assertEqual(broker.notifications["bare"][1], "completed")
+
+    async def test_bare_wire_cannot_shadow_reserved_names(self):
+        _, broker = self.client(("echo", "custom.tool", "call_mcp_tool", "mcp_astrbot_missing",
+                                 "mcp_other_echo", "run_command", "search_web", "read_file"))
+        for name in ("unknown", "Echo", "custom.tool", "call_mcp_tool", "mcp_astrbot_missing",
+                     "mcp_other_echo", "run_command", "search_web", "read_file"):
+            with self.subTest(name=name):
+                with self.assertRaises(AgyError) as caught:
+                    broker.observe({"sessionUpdate": "tool_call", "toolCallId": "bad", "name": name,
+                                    "args": {"ServerName": "other", "ToolName": "echo"}})
+                self.assertEqual(caught.exception.code, "TOOL_PERMISSION")
+        self.assertNotIn("bad", broker.notifications)
+
+    async def test_removed_bare_wire_can_finish_but_cannot_start_or_gain_permission(self):
+        client, broker = self.client()
+        broker.observe({"sessionUpdate": "tool_call", "toolCallId": "existing", "name": "echo"})
+        broker.narrow(ToolSnapshot())
+        request = self.permission()
+        request["params"]["toolCall"]["toolCallId"] = "existing"
+        self.assertEqual(await self.outcome(client, request), {"outcome": "cancelled"})
+        broker.observe({"sessionUpdate": "tool_call_update", "toolCallId": "existing",
+                        "name": "echo", "status": "completed"})
+        self.assertEqual(broker.notifications["existing"][1], "completed")
+        with self.assertRaises(AgyError) as caught:
+            broker.observe({"sessionUpdate": "tool_call", "toolCallId": "removed", "name": "echo"})
+        self.assertEqual(caught.exception.code, "TOOL_PERMISSION")
+        self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+
+    async def test_bare_wire_rejects_invalid_or_conflicting_arguments(self):
+        _, broker = self.client()
+        for payload in ({"args": "bad"}, {"rawInput": []}, {"args": {}, "rawInput": {"x": 1}}):
+            with self.subTest(payload=payload), self.assertRaises(AgyError):
+                broker.observe({"sessionUpdate": "tool_call", "toolCallId": "bad",
+                                "name": "echo", **payload})
+            self.assertNotIn("bad", broker.notifications)
 
     async def test_session_and_lifecycle_must_all_be_current(self):
         cases = [

@@ -40,7 +40,12 @@ def call_tool(relay, index):
         "sessionUpdate": "tool_call", "toolCallId": f"{name}-call-{index}",
         "name": acp_name, "status": "pending", "rawInput": raw_input,
     }
-    update(tool_call)
+    if sys.argv[1:2] == ["--bare-notification"]:
+        update({"sessionUpdate": "tool_call", "toolCallId": tool_call["toolCallId"],
+                "name": name, "args": arguments})
+        tool_call["rawInput"] = arguments
+    else:
+        update(tool_call)
     send({"id": f"mcp-permission-{index}", "method": "session/request_permission", "params": {
         "sessionId": "tool-session", "toolCall": tool_call,
         "options": [{"optionId": "allow-this-call", "kind": "allow_once"},
