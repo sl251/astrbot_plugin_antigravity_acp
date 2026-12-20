@@ -2,7 +2,7 @@ import {getLanguage, t} from "./i18n.js";
 import {isAuthDeniedError, parseBridgeError} from "./api.js";
 import {formatCompactTokens, monitorCount} from "./formatters.js";
 
-export function mountDailyUsage({Option, dom: {$, el}, store, api, recover}) {
+export function mountDailyUsage({Option, dom: {$, el, syncSelects}, store, api, recover}) {
   let dailyDays = 90, dailyMetric = "requests", dailyModel = "";
   let dailyData = null, dailyLoading = false, dailyError = "";
   let dailySelectedDate = null, dailyHoverDate = null, dailyRenderedSelectedDate = null, dailyCellButtons = new Map();
@@ -159,6 +159,7 @@ export function mountDailyUsage({Option, dom: {$, el}, store, api, recover}) {
     }
     if (modelSelect.value !== dailyModel) modelSelect.value = dailyModel;
     modelSelect.disabled = dailyLoading || !models.length;
+    syncSelects?.("daily-model-filter");
 
     if (dailyLoading && !dailyData) {
       summaryEl.replaceChildren();

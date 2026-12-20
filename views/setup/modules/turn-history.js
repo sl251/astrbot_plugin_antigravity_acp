@@ -3,7 +3,7 @@ import {isAuthDeniedError, parseBridgeError} from "./api.js";
 import {fallbackReasonLabels, formatCompactTokens, formatDuration, formatFaultBrief, formatLocalShortDateTime, monitorAgo, monitorCount,
   monitorPercent, monitorTime, rebuildReasonLabels, stopReasonLabels, turnStatusLabels} from "./formatters.js";
 
-export function mountTurnHistory({window, Option, dom: {$, el}, store, api, readMonitor, recover}) {
+export function mountTurnHistory({window, Option, dom: {$, el, syncSelects}, store, api, readMonitor, recover}) {
   let turnHistoryOpen = false, turnHistoryAnimToken = 0;
   let turnHistoryData = null, turnHistoryLoading = false, turnHistoryError = "";
   let turnHistoryInstance = "", turnHistoryStatus = "all", turnHistoryPage = 0, turnHistoryRenderSig = "";
@@ -233,6 +233,7 @@ export function mountTurnHistory({window, Option, dom: {$, el}, store, api, read
     }
     if (instanceSelect.value !== turnHistoryInstance) instanceSelect.value = turnHistoryInstance;
     instanceSelect.disabled = source.instances.length <= 1;
+    syncSelects?.("turn-history-instance");
 
     // 同步状态分段按钮
     for (const statusKey of ["all", "ok", "abnormal"]) {
@@ -556,10 +557,12 @@ export function mountTurnHistory({window, Option, dom: {$, el}, store, api, read
         Promise.allSettled(transitions.map(t => t.finished)).then(() => {
           if (store.isLive() && !turnHistoryOpen && token === turnHistoryAnimToken) {
             panel.hidden = true;
+            syncSelects?.("turn-history-instance");
           }
         });
       } else {
         panel.hidden = true;
+        syncSelects?.("turn-history-instance");
       }
     }
   }
