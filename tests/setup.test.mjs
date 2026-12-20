@@ -3128,6 +3128,51 @@ test("模块入口遍历所有原生模块、无循环依赖且全视图禁用 H
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
 });
 
+test("五个弹窗和其中的原生下拉框均位于 main 之后", () => {
+  const afterMain = html.match(/<\/main>([\s\S]*?)<\/body>/)?.[1];
+  assert.ok(afterMain);
+  for (const id of ["modal-form", "modal-impact", "modal-commands", "risk-confirm", "session-confirm"]) {
+    assert.ok(afterMain.includes('id="' + id + '"'), id);
+  }
+  for (const id of ["model", "effort", "tools-mode", "impact-mig-select"]) {
+    assert.match(afterMain, new RegExp('<select\\b[^>]*\\bid="' + id + '"'));
+  }
+});
+
+const cssRules = readFileSync(new URL("style.css", setupDir), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+function declarationsFor(selector) {
+  return [...cssRules.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(",").some(item => item.trim() === selector))
+    .map(([, , declarations]) => declarations).join("\n");
+}
+
+test("弹窗遮罩和卡片不在原生下拉框上方建立滤镜或变换层", () => {
+  for (const selector of [".modal-backdrop", ".modal-card", ".card"]) {
+    const declarations = declarationsFor(selector);
+    assert.ok(declarations, selector);
+    assert.doesNotMatch(declarations, /(?:^|;)\s*(?:-webkit-)?(?:backdrop-filter|filter|transform|perspective|will-change|contain)\s*:/im, selector);
+  }
+});
+
+test("横向裁剪仅放在 body，弹窗锁滚可传递到视口并在切页和离开时解除", async () => {
+  for (const selector of ["html", ":root"]) {
+    assert.doesNotMatch(declarationsFor(selector), /\boverflow(?:-[xy])?\s*:/);
+  }
+  assert.match(declarationsFor("body"), /\boverflow-x:\s*clip\b/);
+  assert.match(declarationsFor("body.has-modal"), /\boverflow:\s*hidden\b/);
+
+  const ui = await boot(base());
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+  assert.ok(ui.doc.body.classList.contains("has-modal"));
+  ui.api.switchTab("monitor");
+  assert.equal(ui.doc.body.classList.contains("has-modal"), false);
+  ui.get("open-commands").click();
+  assert.ok(ui.doc.body.classList.contains("has-modal"));
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(ui.doc.body.classList.contains("has-modal"), false);
+});
+
 test("主题和窄屏样式满足文字对比度、内容换行与弹窗纵向滚动", async () => {
   const css = readFileSync(new URL("style.css", setupDir), "utf8");
   const luminance = hex => {
