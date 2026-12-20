@@ -186,6 +186,12 @@
     "default": false,
     "hint": "总闸；非空宿主 MCP 或已启用的原生内置工具时激活工具模式（纯内置模式不启动多余 MCP 子进程）。纯聊天同样使用默认 agent 但不挂载工具桥且保持无工具护栏。POSIX 使用私有 Unix socket，Windows 使用仅绑定 127.0.0.1 的每会话认证桥；宿主工具执行/审批仍交宿主。"
   },
+  "experimental_session_resume": {
+    "description": "跨重启恢复会话（实验性，默认关闭）",
+    "type": "bool",
+    "default": false,
+    "hint": "仅在独立隔离目录保留无凭据的会话轨迹，最多 24 小时。插件内登录切换自动失效，无法检测宿主或容器外部手动 agy login 换号。关闭并重载即可回退并自动清理残留目录。"
+  },
   "session_reuse_mode": {
     "description": "会话复用模式",
     "type": "string",

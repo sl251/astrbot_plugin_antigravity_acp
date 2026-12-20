@@ -213,9 +213,26 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         state.sent_start = start + plan.omitted
         return plan
 
+    resumed = None
+    if (not state.decision.reuse and session.client is None and not state.temporary
+            and not state.continuation and not state.finalizing and not state.late_tool_result
+            and runtime.can_try_resume(state.key, tombstone)):
+        resumed = await runtime.try_resume(
+            session, state.key, state.provider_id, state.request, state.model, state.effort,
+            state.snapshot, allow_builtins=state.allow_builtins, tombstone=tombstone,
+            select_fn=hooks.select,
+        )
+        if resumed:
+            state.decision, _ = resumed
+            state.local_meter.bind_session(session)
     commands = getattr(session.client, "available_commands", ()) if state.decision.reuse else ()
     try:
         plan = prepare(commands)
+        if resumed and any(p["type"] == "text" and "/" in p["text"] for p in plan.current):
+            await session.client.wait_for_available_commands()
+            if runtime.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            plan = prepare(session.client.available_commands)
     except AgyError as exc:
         if exc.code != "INPUT_LIMIT" or state.decision.history_relation != "host_append":
             raise
@@ -391,6 +408,8 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
         state.claimed_half_open.consume()
     state.completed = True
     state.local_meter.finish(status="ok")
+    if not state.local_meter.context["upstream_compaction_detected"]:
+        runtime.checkpoint_resumable(session, state.key, state.provider_id)
     event = Event("done", text=answer, result=result)
     return event
 
@@ -404,6 +423,8 @@ def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHoo
         if state.broker:
             state.broker.end_turn()
     # 部分输出或取消的轮次不能成为可复用的历史前缀。
+    if not state.completed or state.local_meter.context["upstream_compaction_detected"]:
+        runtime.discard_persisted(state.key, session=session)
     short_circuited = (
         isinstance(state.failure_exc, AgyError) and state.failure_exc.no_retry
         and state.local_meter.finished and not state.local_meter.request_sent
@@ -565,6 +586,7 @@ async def run_stream_turn(
             # 复用客户端在下一轮开始前重置，涵盖生成器尚未写出提示词时的错误。
             session.client.prompt_sent = False
             state.generation_started = True
+            runtime.mark_resume_dirty(session, state.key)
             turn = hooks.tool_events(session.client, state.prompt, session.broker)
             try:
                 async for event in turn:

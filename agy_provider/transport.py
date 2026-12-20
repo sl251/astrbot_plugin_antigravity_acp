@@ -144,6 +144,15 @@ def image_capability(capabilities):
     return prompt.get("image", False)
 
 
+def _extract_tier_id(result):
+    value = result
+    for key in ("_meta", "antigravity", "tier", "id"):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value if isinstance(value, str) and value.strip() and len(value) <= 128 else None
+
+
 class AcpClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -157,6 +166,9 @@ class AcpClient:
         self._commands_received = asyncio.Event()
         self._pending_commands: dict[str, frozenset[str]] = {}
         self.capabilities: dict = {}
+        self.supports_resume: bool = False
+        self.supports_close: bool = False
+        self.session_tier_id: str | None = None
         self.failed: AgyError | None = None
         self.failure_event = asyncio.Event()
         self.reader: asyncio.Task | None = None
@@ -227,6 +239,12 @@ class AcpClient:
                                   and supports_read(agent.get("version")))
             self.capabilities = result.get("agentCapabilities", {})
             image_capability(self.capabilities)
+            caps = self.capabilities.get("sessionCapabilities")
+            if not isinstance(caps, dict):
+                caps = self.capabilities.get("session_capabilities")
+            if isinstance(caps, dict):
+                self.supports_resume = "resume" in caps
+                self.supports_close = "close" in caps
             self.initialized = True
         except BaseException:
             await self.close()
@@ -251,13 +269,15 @@ class AcpClient:
             except (BrokenPipeError, ConnectionError):
                 raise AgyError("TRANSPORT", "AGY 输入管道已关闭。") from None
 
-    async def request(self, method: str, params: dict, timeout: int) -> dict:
+    async def request(self, method: str, params: dict, timeout: float) -> dict:
         self.stage = (
             method
             if method
             in {
                 "initialize",
                 "session/new",
+                "session/resume",
+                "session/close",
                 "session/set_config_option",
                 "session/prompt",
             }
@@ -313,7 +333,32 @@ class AcpClient:
         sid = result.get("sessionId")
         if not isinstance(sid, str) or not sid:
             raise AgyError("PROTOCOL", "AGY 没有返回 sessionId。")
+        return self._bind_session(sid, result)
+
+    async def resume_session(
+        self, session_id: str, cwd: Path, mcp_servers: list | None = None,
+    ) -> dict:
+        result = await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": mcp_servers or []},
+            self.settings.startup_timeout,
+        )
+        if (not isinstance(result, dict) or result.get("sessionId", session_id) != session_id
+                or not isinstance(result.get("configOptions"), list)):
+            raise AgyError("PROTOCOL", "AGY 恢复会话回执无效。", stage="session/resume")
+        return self._bind_session(session_id, result)
+
+    async def close_session(self, timeout: float = 5.0) -> None:
+        if self.alive and self.session_id and self.supports_close:
+            try:
+                async with asyncio.timeout(timeout):
+                    await self.request("session/close", {"sessionId": self.session_id}, timeout)
+            except (TimeoutError, AgyError, OSError):
+                pass
+
+    def _bind_session(self, sid: str, result: dict) -> dict:
         self.session_id = sid
+        self.session_tier_id = _extract_tier_id(result)
         self.available_commands = self._pending_commands.get(sid, frozenset())
         self._commands_received.clear()
         if sid in self._pending_commands:

@@ -27,6 +27,7 @@ from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
 from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
+from .session_resume import rotate_epoch
 from .login import LoginFlow
 from .media import local_image_paths_supported
 from .models import split_model_effort
@@ -415,8 +416,14 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
         self.quota.invalidate(cancel_task=True)
-        for inst in active_instances():
-            inst.runtime.invalidate_model_cache()
+        try:
+            rotate_epoch(self.root)
+        finally:
+            for inst in active_instances():
+                if hasattr(inst.runtime, "invalidate_auth"):
+                    inst.runtime.invalidate_auth()
+                else:
+                    inst.runtime.invalidate_model_cache()
 
     def _known_models(self):
         models = self.report.get("models")
