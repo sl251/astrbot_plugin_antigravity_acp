@@ -34,7 +34,7 @@ Google permits third-party integrations through supported ACP interfaces. Your a
 2. Upload the plugin package from the [latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) via AstrBot's plugin manager, then reload the plugin. You can also [install from source](README.md#quick-start).
 3. Open **Antigravity ACP → Initial setup** in AstrBot WebUI, or send `/agy setup` as an administrator. Use the language selector for English if needed. In **Environment & sign-in**, check the environment and complete official browser sign-in. If prompted for a callback code, paste it in the panel, never in a public chat. Under **Models**, choose **Add model**, select an available model, choose an effort and instance mode, then save. **Chat only** is a good first choice. Set the instance as the global default if you want AstrBot to route new chats to it.
 
-**Upgrading to [v0.15.7](CHANGELOG.md#01572026-12-20)** keeps your existing settings. This release adds optional persisted user message alignment, improves host-trim rebuild hints, and fixes setup modal select alignment and scroll lock. Reload the plugin and send `/agy status` to check the version. Open Monitoring for session rebuilds and turn details, or go to Tool permissions → Instance capabilities to check a specific model.
+**Upgrading to [v0.16.0](CHANGELOG.md#01602026-12-21)** keeps your existing settings. This release replaces native `<select>` popups on the setup page with custom in-page dropdowns, hardens AGY CLI 1.6.1 protocol and permission-denial handling, and adds opt-in experimental cross-restart ACP session resume (including a fix for AstrBot 4.30.x streaming early close). Reload the plugin and send `/agy status` to check the version. Open Monitoring for session rebuilds and turn details, or go to Tool permissions → Instance capabilities to check a specific model.
 
 ### Configuration notes
 
@@ -44,6 +44,8 @@ Google permits third-party integrations through supported ACP interfaces. Your a
 - **Local attachments** require platform support. On native Windows, use inline PNG/JPEG or an accessible image URL. Setting `media_roots` cannot enable local paths there. In Linux containers, add the actual image directory (usually `/AstrBot/data/temp`) to `media_roots` and reload.
 
 With tools enabled, list host tool names in `eager_mcp_tools` to load their full parameter definitions up front, or use `*` for all tools. Reload the plugin to apply the change. An empty list uses the CLI default. Selective loading was verified with AGY CLI 1.5.26.
+
+Experimental cross-restart session resume (`experimental_session_resume`) is off by default (`false`) and intended only for trusted single-user, single-account deployments. When enabled, isolated transcript directories without OAuth credentials are kept for up to 24 hours (LRU-evicted) so sessions can resume via `session/resume` across restarts or reloads; disabling and reloading purges stored state. See [policy and configuration notes (Chinese)](docs/api.md#工具策略).
 
 To keep idle sessions longer or replay more history when rebuilding a session, adjust these options in AstrBot's Antigravity ACP plugin configuration, then save and reload the plugin.
 

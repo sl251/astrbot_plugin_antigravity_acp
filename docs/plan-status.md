@@ -1,11 +1,14 @@
 # 计划与历史资料状态索引
 
-当前审计基线为 [v0.15.7（2026-12-20）](../CHANGELOG.md#01572026-12-20)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
+当前审计基线为 [v0.16.0（2026-12-21）](../CHANGELOG.md#01602026-12-21)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
 | Issue / PR | 已实现 | 已验证与仍缺证据 |
 | --- | --- | --- |
+| [PR #127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127) | v0.16.0 修复 AstrBot 4.30.x 流式终态早关（`aclosing().aclose()` 触发 `GeneratorExit`）导致未确认 `done_delivered` 与跳过 `checkpoint_resumable()` 的问题 | PR #127 全部 16/16 checks 全绿；本地离线全量 783 项通过（skipped=24，含新增 5 项流式早关跨重启测试）、`node --test tests/setup.test.mjs` 116 项通过；2026-12-21 Linux Docker / AstrBot v4.30.4 / 官方 AGY CLI 1.6.1 真实 webchat 跨重启恢复通过（详见[验收记录](testing.md#agy-161-协议与跨重启恢复验收123)）。Windows 实机跨重启与真实多步工具交接跨重启未验证。 |
+| [#123](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/123) / [PR #126](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/126) | v0.16.0 官方 AGY CLI 1.6.1 协议核验与权限拒绝防重试/清理安全加固，以及默认关闭的实验性跨重启 ACP 会话恢复（`experimental_session_resume=false`） | PR CI 全绿；Linux 容器 CLI 1.6.1 协议与隔离端到端复验及 POSIX 专项 124 项通过；2026-12-21 配合 PR #127 完成生产容器 webchat 跨重启复验与关闭清盘验证。不支持外部手动 `agy login` 换号；轨迹级磁盘预算限流、CLI 1.6.1 内置 `read_file` 与原生 Windows/macOS 实机未验证。 |
+| [#124](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/124) / [PR #125](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/125) | v0.16.0 设置页以页面内自绘下拉控件替换全部 8 个 iframe 原生 `<select>` 弹层，保留键盘导航、视口防裁切、模态框分层 Escape 与无障碍属性 | PR CI 全绿，前端测试 `tests/setup.test.mjs` 覆盖控件契约与清理逻辑。原生 Windows/macOS 高 DPI 真实宿主 iframe 真机确认仍待补充。 |
 | [#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) / [#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) / [PR #121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121) | v0.15.7 支持可选持久化用户消息副本对齐并补充历史裁剪排查提示 | 离线回归与 PR 矩阵 CI 覆盖文本/图片副本对齐、隔离缓存、工具续轮与监控文案。尚待宿主扩展侧（PC #1472）联调验证。 |
 | [PR #122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122) | v0.15.7 移除弹窗遮罩模糊滤镜、提升弹窗至顶层挂载并修复视口锁滚 | 前端测试与无头 Chrome 沙箱 iframe 覆盖锁滚与 DOM/CSS 契约。Windows 高 DPI 真实宿主 iframe 待真机确认。 |
 | [#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116) / [PR #118](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/118) | v0.15.6 兼容已登记宿主工具的裸名通知 | 模拟 CLI 与真实 MCP relay 覆盖带前缀的权限申请和结果回填。报告环境尚待联测。 |

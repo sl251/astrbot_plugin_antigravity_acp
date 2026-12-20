@@ -194,6 +194,18 @@ git diff --check
   - 在隔离目录运行 `tests.test_session_resume`、`tests.test_agy_161_protocol`、`tests.test_onboarding`、`tests.test_architecture_boundaries`、`tests.test_state_ownership`、`tests.test_turn_boundaries` 共 **124 项全通过、0 失败、0 错误、0 跳过**（含持续清理失败防重放保留、逆序保存不覆写新绑定与 `16 MiB` 索引字节预算 LRU 淘汰回归），实跑覆盖 Windows 上跳过的 POSIX 权限位、符号链接、硬链接、FIFO 与 `dir_fd` 安全检查。
   - 注：真实 CLI 1.6.1 隔离端到端复验对应 `081d67f`（其后 `63cdc8f` 仅加固异常保留、逆序保存保护、索引预算与文档契约，未变更 ACP 线协议）。
 
+**v0.16.0 生产容器实机复验与 #127 修复验收（2026-12-21）**
+
+- **缺陷定位与修复（[PR #127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127)）**：在真实宿主 AstrBot 4.30.x 的流式执行链路中，`ToolLoopAgentRunner._step()` 收到首个非 chunk 最终帧即 `break` 并经 `aclosing().aclose()` 关闭生成器；修复前 `text_chat_stream()` 停留在交付最终帧处收到 `GeneratorExit`，导致底层未确认 `done_delivered`、跳过 `checkpoint_resumable()` 并在停机时撤销检查点。修复后 `text_chat_stream()` 直接返回异步生成器以保留 `aclose()` 与 `athrow()` 区分，在最终帧交付遇 `GeneratorExit` 时仅当流式、可持久化、已启用恢复且未触发 `abort_signal` 时推进底层事件流一次完成结算，同时补齐 `continuation=False` 的 `host_signal` 传递、`checkpoint_resumable()` 前再次检查 `host_signal` 及 `done_seen` 防重放一致性。
+- **CI 与本地离线全量回归**：PR #125、#126、#127 全部 GitHub Actions 任务通过（Ubuntu/Windows × Python 3.11/3.12、AstrBot v4.29.4 与 v4.30.0 源码契约、Docker/macOS CLI 环境隔离；PR #127 为 16/16 checks 全绿）。本地离线全量（Python 3.13.5 / Node）：`unittest`（`-W error::ResourceWarning`）**783 项通过**（skipped=24，含新增 5 项流式早关跨重启测试）、`compileall` 通过、`tools/check_sensitive.py` **0 命中**、前端 `node --test tests/setup.test.mjs` **116 项通过**。
+- **真实宿主生产容器实机验收（Linux Docker / AstrBot v4.30.4 / Python 3.12.13 / 官方 AGY CLI 1.6.1，模型 `gemini-4-hydrogen` / `medium`）**：
+  - 容器内定向回归 `tests.test_session_resume` + `tests.test_tool_pipeline` + `tests.test_astrbot_430_contract` **116 项通过**（skipped=2，无失败）。
+  - 开启 `experimental_session_resume = true`，经真实 webchat（`/api/v1/unified-chat/ws`）在固定会话连聊 2 轮，第 2 轮同进程复用：`reused=true`、`input_cached=19711`、`replay_bytes=0`。
+  - 执行 `docker restart astrbot` 后核验：`resume/index-v1.json` 成功保留该会话绑定记录，且 `resume/` 下 `antigravity-oauth-token` 数量为 **0**。
+  - 重启后第 3 轮直接命中 `session/resume` 跨重启恢复：`reused=true`、`rebuild_reasons=[]`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`，准确复述重启前上下文内容。
+  - 关闭 `experimental_session_resume = false` 并重启后，自动清空 `resume/` 目录；默认模式 webchat 端到端正常，无 fallback。
+- **未验证边界**：原生 Windows/macOS 实机（含高 DPI 真实宿主 iframe 自绘下拉真机确认与 Windows 实机跨重启恢复）、开启跨重启恢复下真实多步工具交接跨重启（离线已覆盖）、长期高并发与轨迹级磁盘预算限流、CLI 1.6.1 的 `#41` 内置 `read_file` 专项探针（`builtin_read_file` 已验证版本仍限 `1.5.17`/`1.5.18`/`1.6.0`）。
+
 ## 交付报告
 
 按改动范围写基线/交付 SHA、源码和测试依据、命令/退出码及各环境结果，列出仍未知的事项和回滚路径。文档提交可直接 revert。行为回滚保留宿主配置、登录态及统计文件。
