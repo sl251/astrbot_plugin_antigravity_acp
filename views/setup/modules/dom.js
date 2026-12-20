@@ -41,16 +41,33 @@ export function createDom(document) {
   }
 
   let current;
+  let focusResolver = node => node;
+  let beforeDialogToggle = null;
+  let selectSyncer = null;
+
+  function setSelectBridge({resolveFocus, closeAll, sync} = {}) {
+    focusResolver = typeof resolveFocus === "function" ? resolveFocus : (node => node);
+    beforeDialogToggle = typeof closeAll === "function" ? closeAll : null;
+    selectSyncer = typeof sync === "function" ? sync : null;
+  }
+
+  function syncSelects(...ids) {
+    selectSyncer?.(...ids);
+  }
 
   const dialogs = {
     open(id, initialFocus, trigger = document.activeElement) {
+      beforeDialogToggle?.(false);
       if (current) dialogs.close(current.id, false);
       current = {id, trigger};
       $(id).hidden = false;
       document.body.classList.add("has-modal");
-      $(initialFocus).focus({preventScroll: true});
+      const rawFocus = $(initialFocus);
+      const resolvedFocus = focusResolver(rawFocus) || rawFocus;
+      resolvedFocus.focus({preventScroll: true});
     },
     close(id, restore = true) {
+      beforeDialogToggle?.(false);
       $(id).hidden = true;
       if (current?.id !== id) return;
       const {trigger} = current;
@@ -81,5 +98,5 @@ export function createDom(document) {
     },
   };
 
-  return {$, badge, setInputValue, el, svgNode, kvItem, dialogs};
+  return {$, badge, setInputValue, el, svgNode, kvItem, dialogs, setSelectBridge, syncSelects};
 }

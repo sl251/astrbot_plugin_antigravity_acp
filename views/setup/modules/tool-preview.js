@@ -48,7 +48,7 @@ function previewValues(provider, setup, blocked, isToolReloadRequired) {
   ];
 }
 
-export function mountToolPreview({Option, dom: {$, kvItem}, store, isToolReloadRequired}) {
+export function mountToolPreview({Option, dom: {$, kvItem, syncSelects}, store, isToolReloadRequired}) {
   const select = $("tool-preview-instance");
   const list = $("tool-preview-capabilities");
   let pinned = "", optionsSig = "", valuesSig = "";
@@ -69,6 +69,7 @@ export function mountToolPreview({Option, dom: {$, kvItem}, store, isToolReloadR
     }
     select.disabled = !current;
     if (select.value !== (current?.id || "")) select.value = current?.id || "";
+    syncSelects?.("tool-preview-instance");
     const state = current && instanceState(current);
     const values = current ? previewValues(current, setup, state, isToolReloadRequired) : [];
     const mode = current?.tools_mode;

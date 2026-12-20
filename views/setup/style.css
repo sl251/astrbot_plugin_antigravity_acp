@@ -40,6 +40,7 @@
   --info: #03c9d7;
   --track: rgba(27, 28, 29, 0.08);
   --scrollbar-thumb: rgba(27, 28, 29, 0.20);
+  --dropdown-shadow: 0 8px 24px rgb(0 0 0 / 12%);
 
   /* 图表语义色（JS 内联引用） */
   --accent: var(--primary);
@@ -85,6 +86,7 @@
     --danger-soft: rgba(255, 77, 79, 0.16);
     --track: rgba(232, 234, 237, 0.10);
     --scrollbar-thumb: rgba(232, 234, 237, 0.22);
+    --dropdown-shadow: 0 10px 28px rgb(0 0 0 / 42%);
     --hm-empty-bg: transparent;
     --hm-empty-border: rgba(232, 234, 237, 0.14);
     --hm-zero-bg: #2e343b;
@@ -121,6 +123,7 @@
   --danger-soft: rgba(255, 77, 79, 0.16);
   --track: rgba(232, 234, 237, 0.10);
   --scrollbar-thumb: rgba(232, 234, 237, 0.22);
+  --dropdown-shadow: 0 10px 28px rgb(0 0 0 / 42%);
   --hm-empty-bg: transparent;
   --hm-empty-border: rgba(232, 234, 237, 0.14);
   --hm-zero-bg: #2e343b;
@@ -157,6 +160,7 @@
   --danger-soft: rgba(244, 67, 54, 0.11);
   --track: rgba(27, 28, 29, 0.08);
   --scrollbar-thumb: rgba(27, 28, 29, 0.20);
+  --dropdown-shadow: 0 8px 24px rgb(0 0 0 / 12%);
   --hm-empty-bg: transparent;
   --hm-empty-border: rgba(27, 28, 29, 0.13);
   --hm-zero-bg: #e7edf3;
@@ -192,6 +196,7 @@
   --danger-soft: rgba(255, 77, 79, 0.16);
   --track: rgba(232, 234, 237, 0.10);
   --scrollbar-thumb: rgba(232, 234, 237, 0.22);
+  --dropdown-shadow: 0 10px 28px rgb(0 0 0 / 42%);
   --hm-empty-bg: transparent;
   --hm-empty-border: rgba(232, 234, 237, 0.14);
   --hm-zero-bg: #2e343b;
@@ -1899,8 +1904,10 @@ h2 {
   min-width: 0;
 }
 
-.tool-preview-actions select {
+.tool-preview-actions select,
+.tool-preview-actions .custom-select-trigger {
   flex: 1 1 160px;
+  width: auto;
   text-overflow: ellipsis;
 }
 
@@ -2405,6 +2412,181 @@ select:focus {
   border-color: var(--primary);
 }
 
+/* 自绘下拉控件：页面内固定定位 listbox，避免 iframe + 高 DPI 下原生 select 弹层漂移 */
+.custom-select-native {
+  display: none !important;
+}
+
+.custom-select-sr-only {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+.custom-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  padding: 0 10px 0 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.custom-select-trigger:hover:enabled {
+  border-color: var(--subtle);
+}
+
+.custom-select-trigger[aria-expanded="true"],
+.custom-select-trigger:focus-visible {
+  border-color: var(--primary);
+}
+
+.custom-select-trigger-sm {
+  height: 32px;
+  padding: 0 8px 0 10px;
+  font-size: 12.5px;
+}
+
+.custom-select-trigger-ghost {
+  width: auto;
+  height: 30px;
+  padding: 0 8px 0 11px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.custom-select-trigger-ghost:hover:enabled,
+.custom-select-trigger-ghost[aria-expanded="true"] {
+  border-color: transparent;
+  background: var(--hover);
+  color: var(--text);
+}
+
+.custom-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.custom-select-trigger[aria-expanded="true"] .custom-select-chevron {
+  transform: rotate(180deg);
+  color: var(--primary);
+}
+
+.custom-select-listbox {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--dropdown-shadow);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.custom-select-option {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: calc(var(--radius-control) - 4px);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease;
+}
+
+.custom-select-listbox-sm .custom-select-option {
+  min-height: 30px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+}
+
+.custom-select-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.custom-select-option-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
+  opacity: 0;
+}
+
+.custom-select-option.is-active {
+  background: var(--hover);
+}
+
+.custom-select-option[aria-selected="true"] {
+  background: var(--primary-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.custom-select-option[aria-selected="true"].is-active {
+  background: var(--primary-soft-hover);
+}
+
+.custom-select-option[aria-selected="true"] .custom-select-option-check {
+  opacity: 1;
+}
+
+.custom-select-option[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
@@ -2699,6 +2881,16 @@ body.has-modal {
   .quota-switch-label {
     min-height: 36px;
   }
+
+  .custom-select-trigger-sm,
+  .custom-select-trigger-ghost {
+    min-height: 36px;
+  }
+
+  .custom-select-option,
+  .custom-select-listbox-sm .custom-select-option {
+    min-height: 44px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2727,8 +2919,24 @@ body.has-modal {
   .quota-switch-input::after,
   .hm-cell,
   .hm-swatch,
-  .diag-fallback {
+  .diag-fallback,
+  .custom-select-trigger,
+  .custom-select-listbox {
     border: 1px solid CanvasText;
+  }
+
+  .custom-select-option.is-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .custom-select-option[aria-selected="true"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .custom-select-option[aria-selected="true"] .custom-select-option-check {
+    color: HighlightText;
   }
 }
 
