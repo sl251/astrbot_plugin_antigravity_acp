@@ -308,6 +308,90 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current_epoch(self.root), new)
             epoch = new
 
+    async def test_delayed_retirement_preserves_new_binding(self):
+        first, second = self.runtime(), self.runtime()
+        old = await self.turn(first)
+        old_home = old.home
+        closed, proceed = asyncio.Event(), asyncio.Event()
+        discard = first.discard_persisted
+
+        async def delayed(*args, **kwargs):
+            closed.set()
+            await proceed.wait()
+            await discard(*args, **kwargs)
+
+        with patch.object(first, "discard_persisted", delayed):
+            retirement = first._retire(KEY, old, "manual_rebuild")
+            try:
+                await asyncio.wait_for(closed.wait(), 5)
+                self.assertFalse(old_home.exists())
+                current = await self.turn(second)
+                home, record = current.home, current.resume_pending_record
+                await second.close()
+                self.assertFalse(second._active_resume_slots)
+            finally:
+                proceed.set()
+                await retirement
+        self.assertEqual(first.resume_store.get(KEY), record)
+        self.assertTrue(home.is_dir())
+        await first.discard_persisted(KEY, max_updated_at=record.updated_at - 1)
+        self.assertEqual(first.resume_store.get(KEY), record)
+        self.assertTrue(home.is_dir())
+        await first.discard_persisted(KEY, max_updated_at=record.updated_at)
+        self.assertFalse(home.exists())
+
+    async def test_cleared_checkpoint_revokes_owned_slot(self):
+        runtime = self.runtime()
+        session = await self.turn(runtime)
+        home = session.home
+        runtime.resume_store.save(session.resume_pending_record)
+        session.clear_checkpoint()
+        await session.close()
+        self.assertFalse(home.exists())
+        self.assertIsNone(runtime.resume_store.get(KEY))
+
+    async def test_cancelled_discard_joins_worker_before_new_save(self):
+        home = await self.suspend()
+        runtime = self.runtime()
+        store = runtime.resume_store
+        record = store.get(KEY)
+        started, finished = asyncio.Event(), threading.Event()
+        proceed = threading.Event()
+        loop = asyncio.get_running_loop()
+        delete = store.delete
+
+        def delayed(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            if not proceed.wait(5):
+                raise AssertionError("未收到继续删除信号。")
+            result = delete(*args, **kwargs)
+            finished.set()
+            return result
+
+        with patch.object(store, "delete", delayed):
+            task = asyncio.create_task(runtime.discard_persisted(KEY))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+            finally:
+                proceed.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertTrue(finished.is_set())
+        self.assertFalse(home.exists())
+        slot, path, lease = store.allocate_slot()
+        try:
+            (path / "agy").mkdir()
+            (path / "workspace").mkdir()
+            new = replace(record, slot_id=slot)
+            store.save(new)
+        finally:
+            lease.release()
+        self.assertEqual(store.get(KEY), new)
+
     async def test_path_validation_and_auth_directory_failure(self):
         for invalid in (None, ".", "..", "a..b", "../sid", "C:drive", "a/b", "a\\b", "a" * 129):
             self.assertFalse(is_safe_session_id(invalid))
@@ -757,6 +841,47 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(home.exists())
                 self.assertIsNone(runtime.resume_store.get(KEY))
 
+    async def test_cancel_during_lease_release_revokes_checkpoint(self):
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                runtime = self.runtime()
+                release = runtime._release
+                entered, proceed = asyncio.Event(), asyncio.Event()
+                captured = []
+
+                async def delayed(key, session, temporary):
+                    self.assertTrue(session.resume_clean)
+                    captured.append((session, session.home))
+                    if saved:
+                        runtime.stopped = True
+                        await release(key, session, temporary)
+                    entered.set()
+                    await proceed.wait()
+                    if not saved:
+                        await release(key, session, temporary)
+
+                with patch.object(runtime, "_release", delayed):
+                    task = asyncio.create_task(self.turn(runtime))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 5)
+                        session, home = captured[0]
+                        if saved:
+                            self.assertIsNotNone(runtime.resume_store.get(KEY))
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        self.assertFalse(task.done())
+                        self.assertFalse(session.resume_clean)
+                        self.assertIsNone(session.resume_pending_record)
+                    finally:
+                        proceed.set()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                if not saved:
+                    await runtime._retire(KEY, session, "idle_expired")
+                await runtime.close()
+                self.assertFalse(home.exists())
+                self.assertIsNone(runtime.resume_store.get(KEY))
+
     async def test_source_failure_after_done_and_busy_shutdown(self):
         async def failed_source(*args):
             yield Event("text", "合成输出")
@@ -1042,6 +1167,33 @@ finally:
             self.assertFalse(runtime._active_resume_slots)
             await runtime.close()
 
+    async def test_cleanup_failure_preserves_original_replay_barriers(self):
+        for resume in (True, False):
+            with self.subTest(resume=resume):
+                if resume:
+                    await self.suspend()
+                runtime = self.runtime()
+                original = Session.close_unlocked
+                error = AgyError("REGION", "地区受限", no_retry=True, no_fallback=True)
+
+                async def failed_cleanup(session):
+                    had_client = session.client is not None
+                    await original(session)
+                    if had_client:
+                        raise PermissionError()
+
+                method = "resume_session" if resume else "new_session"
+                with (patch.object(AcpClient, method, side_effect=error),
+                      patch.object(Session, "close_unlocked", failed_cleanup),
+                      patch("agy_provider.sessions.logger") as logger,
+                      self.assertRaises(AgyError) as caught):
+                    await self.turn(runtime, request(self.history) if resume else request())
+                self.assertIs(caught.exception, error)
+                self.assertEqual(caught.exception.code, "REGION")
+                self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+                logger.warning.assert_called_once()
+                await runtime.close()
+
     async def test_auth_revocation_between_resume_and_prompt(self):
         for change in ("invalidate", "generation", "retire", "client", "stop"):
             with self.subTest(change=change):
@@ -1063,11 +1215,56 @@ finally:
                     else:
                         runtime.stopped = True
 
-                with patch.object(runtime, "mark_resume_dirty", changed), self.assertRaises(AgyError) as caught:
+                with (patch.object(runtime, "mark_resume_dirty", changed),
+                      patch.object(runtime, "discard_persisted", wraps=runtime.discard_persisted) as discard,
+                      self.assertRaises(AgyError) as caught):
                     await self.turn(runtime, request(self.history))
+                self.assertTrue(all(call.kwargs.get("slot_id") for call in discard.await_args_list))
                 self.assertEqual(caught.exception.code, "CLOSED" if change == "stop" else "AUTH")
                 self.assertEqual(len(self.events("prompt")), count)
                 self.assertFalse(home.exists())
+                await runtime.close()
+
+    async def test_auth_revocation_while_prompt_waits_for_write_lock(self):
+        for change in ("invalidate", "generation", "retire", "client", "stop"):
+            with self.subTest(change=change):
+                runtime = self.runtime()
+                waiting = asyncio.Event()
+                write = AcpClient._write
+
+                async def blocked(client, obj, **kwargs):
+                    if obj.get("method") == "session/prompt":
+                        await client.write_lock.acquire()
+                        waiting.set()
+                    await write(client, obj, **kwargs)
+
+                with patch.object(AcpClient, "_write", blocked):
+                    task = asyncio.create_task(self.turn(runtime))
+                    await asyncio.wait_for(waiting.wait(), 5)
+                    session = runtime.sessions[KEY]
+                    client = session.client
+                    stdin = client.proc.stdin
+                    with patch.object(stdin, "write", wraps=stdin.write) as sent:
+                        try:
+                            self.assertIsNotNone(client.pre_prompt_guard)
+                            if change == "invalidate":
+                                runtime.invalidate_auth()
+                            elif change == "generation":
+                                runtime.auth_generation += 1
+                            elif change == "retire":
+                                session.retire_on_release = True
+                            elif change == "client":
+                                client.reusable = False
+                            else:
+                                runtime.stopped = True
+                        finally:
+                            client.write_lock.release()
+                        with self.assertRaises(AgyError) as caught:
+                            await task
+                        self.assertFalse(any(b"session/prompt" in call.args[0] for call in sent.call_args_list))
+                self.assertEqual(caught.exception.code, "CLOSED" if change == "stop" else "AUTH")
+                self.assertFalse(client.prompt_sent)
+                self.assertIsNone(client.pre_prompt_guard)
                 await runtime.close()
 
     async def test_auth_epoch_opt_in_and_failure_isolation(self):
@@ -1077,8 +1274,10 @@ finally:
             Onboarding._auth_changed(service)
         self.assertFalse((self.root / "auth-epoch-v1.json").exists())
         self.assertFalse((self.root / ".auth-epoch.lock").exists())
+        self.assertIsNone(getattr(service, "_auth_rotation_task", None))
+        home = await self.suspend()
         runtime = self.runtime()
-        session = await self.turn(runtime)
+        session = await self.turn(runtime, key=digest("其他"))
         self.assertTrue(session.resume_clean)
         broken = Mock()
         broken.invalidate_auth.side_effect = RuntimeError()
@@ -1087,8 +1286,11 @@ finally:
         instances = [SimpleNamespace(runtime=item) for item in (broken, runtime, legacy)]
         with (patch("agy_provider.onboarding.active_instances", return_value=instances),
               patch("agy_provider.onboarding.rotate_epoch", side_effect=PermissionError()) as rotate,
+              patch.object(runtime.resume_store, "purge_all", side_effect=PermissionError()),
               patch("agy_provider.onboarding.logger") as logger):
             Onboarding._auth_changed(service)
+            self.assertFalse(runtime.resume_enabled)
+            await runtime.initialize_resume()
             rotate.assert_called_once_with(self.root)
             logger.error.assert_called_once()
             self.assertTrue(logger.warning.called)
@@ -1099,7 +1301,145 @@ finally:
         self.assertFalse(runtime.resume_enabled or session.resume_clean)
         self.assertIsNone(session.resume_pending_record)
         await runtime.close()
-        self.assertIsNone(runtime.resume_store.get(KEY))
+        self.assertTrue(home.is_dir())
+        self.assertIsNotNone(runtime.resume_store.get(KEY))
+        fresh = self.runtime()
+        self.assertFalse(fresh.resume_enabled)
+        with patch.object(fresh.resume_store, "consume") as consume:
+            cold = await self.turn(fresh, request(self.history))
+            consume.assert_not_called()
+        self.assertNotEqual(cold.home, home)
+        self.assertFalse(cold.resume_clean)
+        self.assertFalse(self.events("resume"))
+
+    async def test_sync_epoch_failure_disables_before_invalidation(self):
+        service = SimpleNamespace(root=self.root, settings=self.settings, auth_epoch=0,
+                                  cached_models=[], efforts_by_model={}, quota=Mock())
+        actions = []
+        legacy = SimpleNamespace(
+            disable_resume_for_process=lambda: actions.append("禁用"),
+            invalidate_auth=lambda: actions.append("失效"),
+        )
+        with (patch("agy_provider.onboarding.active_instances", return_value=[SimpleNamespace(runtime=legacy)]),
+              patch("agy_provider.onboarding.rotate_epoch", side_effect=TimeoutError()),
+              patch("agy_provider.onboarding.logger") as logger):
+            await asyncio.to_thread(Onboarding._auth_changed, service)
+        logger.error.assert_called_once()
+        self.assertEqual(actions, ["禁用", "失效"])
+        self.assertFalse(self.runtime().resume_enabled)
+        self.assertFalse(session_resume.is_epoch_rotation_pending(self.root))
+
+    async def test_epoch_file_lock_timeout_does_not_block_loop(self):
+        service = SimpleNamespace(root=self.root, settings=self.settings, auth_epoch=0,
+                                  cached_models=[], efforts_by_model={}, quota=Mock())
+        runtime = self.runtime()
+        fd = session_resume._acquire_file(self.root / ".auth-epoch.lock", blocking=False)
+        self.assertIsNotNone(fd)
+        try:
+            with (patch.object(session_resume, "_LOCK_TIMEOUT_SECONDS", 0.15),
+                  patch("agy_provider.onboarding.active_instances",
+                        return_value=[SimpleNamespace(runtime=runtime)]),
+                  patch("agy_provider.onboarding.logger") as logger):
+                start = time.monotonic()
+                Onboarding._auth_changed(service)
+                self.assertLess(time.monotonic() - start, 0.1)
+                self.assertEqual(runtime.auth_generation, 1)
+                self.assertTrue(session_resume.is_epoch_rotation_pending(self.root))
+                fresh = self.runtime()
+                self.assertFalse(fresh.resume_enabled)
+                waiter = asyncio.create_task(fresh.initialize_resume())
+                await asyncio.sleep(0.01)
+                self.assertFalse(waiter.done())
+                await asyncio.wait_for(asyncio.gather(waiter, runtime.initialize_resume()), 2)
+                logger.error.assert_called_once()
+                self.assertTrue(runtime.resume_disabled_due_to_auth_error)
+                self.assertFalse(session_resume.is_epoch_rotation_pending(self.root))
+                self.assertFalse(fresh.resume_enabled or self.runtime().resume_enabled)
+                self.assertTrue(session_resume.is_resume_disabled_for_data_root(self.root))
+        finally:
+            session_resume._release_file(fd)
+
+    async def test_lock_domains_and_rotation_counts(self):
+        token = object()
+        for item in (token, token, None):
+            session_resume.begin_epoch_rotation(self.root, item)
+        self.assertEqual(session_resume.pending_epoch_rotations(self.root), (token,))
+        for _ in range(2):
+            session_resume.finish_epoch_rotation(self.root, token)
+        self.assertTrue(session_resume.is_epoch_rotation_pending(self.root))
+        self.assertFalse(session_resume.pending_epoch_rotations(self.root))
+        session_resume.finish_epoch_rotation(self.root)
+        self.assertFalse(session_resume.is_epoch_rotation_pending(self.root))
+
+        runtime = self.runtime()
+        other = asyncio.new_event_loop()
+        foreign = other.create_future()
+        session_resume.begin_epoch_rotation(self.root, foreign)
+        try:
+            await asyncio.wait_for(runtime.initialize_resume(), 1)
+            self.assertFalse(runtime.resume_enabled)
+        finally:
+            session_resume.finish_epoch_rotation(self.root, foreign)
+            foreign.cancel()
+            other.close()
+        self.assertTrue(runtime.resume_enabled)
+
+        store = ResumeStore(self.root / "resume")
+        with patch.object(session_resume, "_LOCK_TIMEOUT_SECONDS", 0.05):
+            with session_resume._EPOCH_LOCK:
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(asyncio.to_thread(current_epoch, self.root), 1)
+                slot, _, lease = await asyncio.to_thread(store.allocate_slot)
+            with session_resume._INDEX_LOCK:
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(asyncio.to_thread(store.get, KEY), 1)
+                await asyncio.wait_for(asyncio.to_thread(lease.release), 1)
+                await asyncio.wait_for(asyncio.to_thread(current_epoch, self.root), 1)
+            fd = session_resume._acquire_file(store.root / ".index.lock", blocking=False)
+            try:
+                with self.assertRaisesRegex(TimeoutError, "获取跨进程文件锁超时"):
+                    await asyncio.wait_for(asyncio.to_thread(store.get, KEY), 1)
+                lease = SlotLease.try_acquire(store.root, slot)
+                self.assertIsNotNone(lease)
+                lease.release()
+            finally:
+                session_resume._release_file(fd)
+
+    async def test_serial_rotations_and_legacy_invalidation(self):
+        service = SimpleNamespace(root=self.root, settings=self.settings, auth_epoch=0,
+                                  cached_models=[], efforts_by_model={}, quota=Mock())
+        runtime = self.runtime()
+        await runtime.initialize_resume()
+        started, proceed = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def rotate(root):
+            calls.append("开始")
+            loop.call_soon_threadsafe(started.set)
+            if not proceed.wait(5):
+                raise AssertionError("未收到继续轮换信号。")
+            rotate_epoch(root)
+            calls.append("结束")
+
+        legacy = SimpleNamespace(invalidate_auth=lambda: calls.append("失效"))
+        with (patch("agy_provider.onboarding.active_instances", return_value=[SimpleNamespace(runtime=legacy)]),
+              patch("agy_provider.onboarding.rotate_epoch", rotate)):
+            Onboarding._auth_changed(service)
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                waiter = asyncio.create_task(runtime.initialize_resume())
+                await asyncio.sleep(0)
+                Onboarding._auth_changed(service)
+                await asyncio.sleep(0)
+                self.assertEqual(len(session_resume.pending_epoch_rotations(self.root)), 2)
+                self.assertFalse(runtime.resume_enabled or waiter.done())
+            finally:
+                proceed.set()
+                await waiter
+            self.assertTrue(service._auth_rotation_task.done())
+            self.assertTrue(runtime.resume_enabled)
+            self.assertEqual(calls, ["失效", "开始", "失效", "结束", "开始", "结束"])
 
     async def test_index_bound_and_disk_transactions_off_event_loop(self):
         runtime = self.runtime()

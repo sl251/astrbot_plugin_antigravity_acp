@@ -27,7 +27,12 @@ from .errors import AUTH_HINT, PERMISSION_HINTS, AgyError
 from .host_registry import DEFAULT_CONFIG, PROVIDER_TYPE, active_instances
 from .web_errors import WEB_HEADERS, session_web_error, web_error
 from .session_admin import rebuild_session
-from .session_resume import rotate_epoch
+from .session_resume import (
+    begin_epoch_rotation,
+    disable_resume_for_data_root,
+    finish_epoch_rotation,
+    rotate_epoch,
+)
 from .login import LoginFlow
 from .media import local_image_paths_supported
 from .models import split_model_effort
@@ -345,6 +350,7 @@ class Onboarding:
         self.result = None
         self.action_error = ""
         self.auth_epoch = 0
+        self._auth_rotation_task = None
         self.owner_key = secrets.token_bytes(32)
         self.login = LoginFlow(settings, self.root, self._check, self._auth_changed)
         self.quota = QuotaService(settings, logger=logger, is_login_busy=lambda: self.login.busy)
@@ -416,25 +422,68 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
         self.quota.invalidate(cancel_task=True)
-        failed = False
-        try:
-            if (self.settings.experimental_session_resume
-                    or (self.root / "auth-epoch-v1.json").exists()):
-                rotate_epoch(self.root)
-        except (OSError, ValueError):
-            failed = True
-            logger.error("AGY 登录代次更新失败，当前实例将停用跨重启恢复。")
-        for inst in active_instances():
-            if failed:
+
+        def disable_instances():
+            for inst in active_instances():
                 try:
                     inst.runtime.disable_resume_for_process()
                 except Exception:
                     logger.warning("AGY 实例停用恢复失败，将继续撤销登录状态。")
+
+        rotation_task = None
+        if (getattr(self.settings, "experimental_session_resume", False)
+                or os.path.lexists(self.root / "auth-epoch-v1.json")):
+            failure_message = "AGY 登录代次更新失败，当前数据目录将停用跨重启恢复。"
             try:
-                if hasattr(inst.runtime, "invalidate_auth"):
-                    inst.runtime.invalidate_auth()
-                else:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    rotate_epoch(self.root)
+                except (TimeoutError, OSError, ValueError):
+                    logger.error(failure_message)
+                    disable_resume_for_data_root(self.root)
+                    disable_instances()
+            else:
+                previous = getattr(self, "_auth_rotation_task", None)
+
+                async def rotate():
+                    failed = True
+                    try:
+                        if previous is not None and not previous.done():
+                            await asyncio.gather(previous, return_exceptions=True)
+                        await asyncio.to_thread(rotate_epoch, self.root)
+                        failed = False
+                    except (TimeoutError, OSError, ValueError):
+                        logger.error(failure_message)
+                    finally:
+                        finish_epoch_rotation(self.root, token=rotation_task, failed=failed)
+                        if failed:
+                            disable_instances()
+
+                def rotation_done(task):
+                    if task.cancelled():
+                        # 任务首次运行前被取消时，协程的清理块尚未生效。
+                        finish_epoch_rotation(self.root, token=task, failed=True)
+                    elif task.exception() is not None:
+                        logger.error(failure_message)
+
+                rotation_task = asyncio.create_task(rotate())
+                begin_epoch_rotation(self.root, token=rotation_task)
+                rotation_task.add_done_callback(rotation_done)
+                self._auth_rotation_task = rotation_task
+
+        for inst in active_instances():
+            try:
+                invalidate = getattr(inst.runtime, "invalidate_auth", None)
+                if invalidate is None:
                     inst.runtime.invalidate_model_cache()
+                elif rotation_task is None:
+                    invalidate()
+                else:
+                    try:
+                        invalidate(wait_for=rotation_task)
+                    except TypeError:
+                        invalidate()
             except Exception:
                 logger.warning("AGY 实例登录状态撤销失败，将继续处理其他实例。")
 
@@ -1092,4 +1141,6 @@ class Onboarding:
                 self.job.cancel()
             await asyncio.gather(self.job, return_exceptions=True)
         await self.login.close()
+        if self._auth_rotation_task is not None and not self._auth_rotation_task.done():
+            await asyncio.gather(self._auth_rotation_task, return_exceptions=True)
         await self.quota.close()

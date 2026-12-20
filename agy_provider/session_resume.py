@@ -30,9 +30,73 @@ MAX_HOST_EXPECTED_HASHES = 4096
 MAX_PERSISTED_PER_INSTANCE_FLOOR = 16
 _DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 _INDEX_LIMIT = 16 * 1024 * 1024
-_LOCK = threading.RLock()
-_REGISTRY_LOCK = threading.Lock()
+_LOCK_TIMEOUT_SECONDS = 3.0
+_LOCK_POLL_INTERVAL = 0.01
+_EPOCH_LOCK = threading.Lock()
+_INDEX_LOCK = threading.RLock()
+_SLOT_LOCK = threading.Lock()
+_AUTH_STATE_LOCK = threading.Lock()
 _ACTIVE_BY_ROOT = WeakValueDictionary()
+_DISABLED_DATA_ROOTS: set[Path] = set()
+_PENDING_EPOCH_ROTATIONS: dict[Path, int] = {}
+_EPOCH_ROTATION_WAITERS: dict[Path, set[object]] = {}
+
+
+def disable_resume_for_data_root(data_root):
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        _DISABLED_DATA_ROOTS.add(root)
+
+
+def is_resume_disabled_for_data_root(data_root) -> bool:
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        return root in _DISABLED_DATA_ROOTS
+
+
+def begin_epoch_rotation(data_root, token=None):
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        if token is not None:
+            waiters = _EPOCH_ROTATION_WAITERS.setdefault(root, set())
+            if token in waiters:
+                return
+            waiters.add(token)
+        _PENDING_EPOCH_ROTATIONS[root] = _PENDING_EPOCH_ROTATIONS.get(root, 0) + 1
+
+
+def finish_epoch_rotation(data_root, token=None, *, failed=False):
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        if failed:
+            _DISABLED_DATA_ROOTS.add(root)
+        count = _PENDING_EPOCH_ROTATIONS.get(root, 0)
+        waiters = _EPOCH_ROTATION_WAITERS.get(root, set())
+        if token is not None:
+            if token not in waiters:
+                return
+            waiters.remove(token)
+            if not waiters:
+                del _EPOCH_ROTATION_WAITERS[root]
+        elif count <= len(waiters):
+            # 无句柄的轮换只能撤销自己的计数。
+            return
+        if count == 1:
+            del _PENDING_EPOCH_ROTATIONS[root]
+        else:
+            _PENDING_EPOCH_ROTATIONS[root] = count - 1
+
+
+def is_epoch_rotation_pending(data_root) -> bool:
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        return root in _PENDING_EPOCH_ROTATIONS
+
+
+def pending_epoch_rotations(data_root) -> tuple:
+    root = windows_long_path(data_root).absolute()
+    with _AUTH_STATE_LOCK:
+        return tuple(_EPOCH_ROTATION_WAITERS.get(root, ()))
 
 
 def is_safe_session_id(value) -> bool:
@@ -259,32 +323,48 @@ def ensure_strict_settings(home: Path) -> None:
                 {"toolPermission": "strict", "agentMode": ""}, strict=True)
 
 
-def _acquire_file(path, *, blocking):
+@contextmanager
+def _bounded_lock(lock):
+    if not lock.acquire(timeout=_LOCK_TIMEOUT_SECONDS):
+        raise TimeoutError("获取进程内锁超时。")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _acquire_file(path, *, blocking, timeout=_LOCK_TIMEOUT_SECONDS):
     """锁定后核对目录项，避免等候期间锁文件被换掉导致两个持有者。"""
+    deadline = time.monotonic() + timeout
     while True:
         with suppress(FileNotFoundError):
             _regular(path.lstat(), 1)
         fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        acquired = False
         try:
             info = os.fstat(fd)
             _regular(info, 1)
             if os.name == "nt":
-                msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
-                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if os.path.samestat(info, path.lstat()):
+                acquired = True
                 return fd
         except FileNotFoundError:
             pass
         except OSError as exc:
-            os.close(fd)
-            if not blocking and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                return None
-            raise
-        except BaseException:
-            os.close(fd)
-            raise
-        os.close(fd)
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+        finally:
+            if not acquired:
+                os.close(fd)
+        if not blocking:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("获取跨进程文件锁超时。")
+        time.sleep(min(_LOCK_POLL_INTERVAL, remaining))
 
 
 def _release_file(fd, path=None):
@@ -302,8 +382,8 @@ def _release_file(fd, path=None):
 
 
 def _active_slots(root):
-    with _REGISTRY_LOCK:
-        return _ACTIVE_BY_ROOT.setdefault(root.absolute(), set())
+    """调用方持有槽位锁，同一目录的租约共用活跃集合。"""
+    return _ACTIVE_BY_ROOT.setdefault(root.absolute(), set())
 
 
 class SlotLease:
@@ -317,33 +397,45 @@ class SlotLease:
         if not is_safe_slot_id(slot_id):
             raise ValueError("槽位名称无效。")
         root = windows_long_path(resume_root)
-        with _LOCK:
+        if not _SLOT_LOCK.acquire(blocking=False):
+            return None
+        try:
             active = _active_slots(root)
             if slot_id in active:
                 return None
+            active.add(slot_id)
+        finally:
+            _SLOT_LOCK.release()
+        fd = None
+        try:
             path = root / f".{slot_id}.lock"
             fd = _acquire_file(path, blocking=False)
+            return cls(path, slot_id, active, fd) if fd is not None else None
+        finally:
             if fd is None:
-                return None
-            active.add(slot_id)
-            return cls(path, slot_id, active, fd)
+                with _SLOT_LOCK:
+                    active.discard(slot_id)
 
     def release(self):
-        with _LOCK:
-            if self.fd is not None:
-                fd, self.fd = self.fd, None
+        with _SLOT_LOCK:
+            if self.fd is None:
+                return
+            fd, self.fd = self.fd, None
+        try:
+            _release_file(fd, self.path)
+        finally:
+            with _SLOT_LOCK:
                 self.active.discard(self.slot_id)
-                _release_file(fd, self.path)
 
 
 @contextmanager
 def _epoch_lock(data_root):
-    with _LOCK:
+    with _bounded_lock(_EPOCH_LOCK):
         root = windows_long_path(data_root)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not _safe_parents(root) or not _directory(root):
             raise OSError("认证代次目录不安全。")
-        fd = _acquire_file(root / ".auth-epoch.lock", blocking=True)
+        fd = _acquire_file(root / ".auth-epoch.lock", blocking=True, timeout=_LOCK_TIMEOUT_SECONDS)
         try:
             yield root / "auth-epoch-v1.json"
         finally:
@@ -487,7 +579,8 @@ class ResumeStore:
         self.max_slots = max_slots
         self.clock = clock
         # 热重载期间两个运行时可能短暂重叠，清理孤儿时必须保留双方在用的目录。
-        self.active_slots = _active_slots(self.root)
+        with _SLOT_LOCK:
+            self.active_slots = _active_slots(self.root)
         self._records = {}
         self._revision = None
 
@@ -513,13 +606,13 @@ class ResumeStore:
 
     @contextmanager
     def _transaction(self, *, create=False, purge=False, load=True):
-        with _LOCK:
+        with _bounded_lock(_INDEX_LOCK):
             if not self._root_ready(create=create):
                 self._records, self._revision = {}, None
                 yield False
                 return
             path = self.root / ".index.lock"
-            fd = _acquire_file(path, blocking=True)
+            fd = _acquire_file(path, blocking=True, timeout=_LOCK_TIMEOUT_SECONDS)
             try:
                 if load and not purge:
                     self._load()
@@ -645,12 +738,14 @@ class ResumeStore:
             return evicted
 
     def delete(self, session_key: str, *, delete_dir: bool = True,
-               slot_id: str | None = None, owner: SlotLease | None = None) -> bool:
+               slot_id: str | None = None, owner: SlotLease | None = None,
+               max_updated_at: float | None = None) -> bool:
         with self._transaction() as ready:
             if not ready:
                 return False
             record = self._records.get(session_key)
-            if record and (slot_id is None or record.slot_id == slot_id):
+            if (record and (slot_id is None or record.slot_id == slot_id)
+                    and (max_updated_at is None or record.updated_at <= max_updated_at)):
                 owned = (not delete_dir and owner is not None and owner.fd is not None
                          and owner.slot_id == record.slot_id and owner.path.parent == self.root)
                 lease = None if owned else SlotLease.try_acquire(self.root, record.slot_id)
@@ -666,9 +761,6 @@ class ResumeStore:
                 finally:
                     if lease:
                         lease.release()
-            if (delete_dir and is_safe_slot_id(slot_id)
-                    and not any(r.slot_id == slot_id for r in self._records.values())):
-                return self._remove_idle(slot_id)
             return False
 
     def _remove_idle(self, slot):

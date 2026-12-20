@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -180,6 +180,7 @@ class AcpClient:
         self.reusable = True
         self.auto_builtin_possible = False
         self.on_auto_builtin = None
+        self.pre_prompt_guard: Callable[[], None] | None = None
         self.initialized = False
         self.verified_read = False
         self.close_lock = asyncio.Lock()
@@ -259,6 +260,12 @@ class AcpClient:
             json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode()
         async with self.write_lock:
+            if self.failed and not cancelling:
+                raise self.failed
+            if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
+                raise AgyError("TRANSPORT", "AGY 连接已关闭。")
+            if obj.get("method") == "session/prompt" and self.pre_prompt_guard is not None:
+                self.pre_prompt_guard()
             try:
                 self.proc.stdin.write(data)
                 if obj.get("method") == "session/prompt":

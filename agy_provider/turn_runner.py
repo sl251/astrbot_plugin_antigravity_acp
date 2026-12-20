@@ -1,6 +1,7 @@
 """单轮 ACP 执行编排，通过显式状态和依赖注入保持会话池边界。"""
 
 import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -421,6 +422,7 @@ def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHoo
         session.clear_checkpoint()
     if state.generation_started:
         state.client.on_auto_builtin = None
+        state.client.pre_prompt_guard = None
         state.local_meter.observe_client(state.client)
         state.local_meter.auto_builtin_possible |= getattr(state.client, "auto_builtin_possible", False)
         if state.broker:
@@ -544,6 +546,7 @@ async def run_stream_turn(
     queue_deadline: float | None = None,
 ) -> AsyncIterator[Event]:
     """在租约内执行一轮，按原有边界关闭事件源和结算取消。"""
+    turn_started_wall = time.time()
     if callable(hooks):
         hooks = hooks()
     temporary = key is None
@@ -589,13 +592,21 @@ async def run_stream_turn(
             session.client.prompt_sent = False
             state.generation_started = True
             runtime.mark_resume_dirty(session, state.key)
+
+            def check_prompt_ready():
+                if runtime.stopped:
+                    raise AgyError("CLOSED", "插件已停用或重新加载。")
+                if (session.auth_generation != runtime.auth_generation or session.retire_on_release
+                        or not getattr(session.client, "reusable", True)):
+                    raise AgyError("AUTH", "登录状态已变化，当前会话已失效，请重试。")
+
+            check_prompt_ready()
             if state.persistable:
-                await runtime.discard_persisted(state.key, session=session)
-            if runtime.stopped:
-                raise AgyError("CLOSED", "插件已停用或重新加载。")
-            if (session.auth_generation != runtime.auth_generation or session.retire_on_release
-                    or not getattr(session.client, "reusable", True)):
-                raise AgyError("AUTH", "登录状态已变化，当前会话已失效，请重试。")
+                await runtime.discard_persisted(
+                    state.key, session=session, max_updated_at=turn_started_wall,
+                )
+            check_prompt_ready()
+            state.client.pre_prompt_guard = check_prompt_ready
             turn = hooks.tool_events(session.client, state.prompt, session.broker)
             try:
                 async for event in turn:
