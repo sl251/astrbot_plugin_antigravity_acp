@@ -4424,3 +4424,41 @@ test("会话列表区分 host_append 与 exact 复用文案（中英文）", asy
     ui.api.dispose();
   }
 });
+
+test("登录状态变更重建原因在中英文会话列表与诊断报告正确渲染", async () => {
+  const rows = [
+    {last_turn: {reused: false, history_relation: "unknown", primary_reason: "auth_changed", rebuild_reasons: ["auth_changed"], tool_handed_off: false}},
+  ];
+  for (const [language, expectedLabel] of [
+    ["zh-CN", "登录状态变更"],
+    ["en-US", "Auth state changed"],
+  ]) {
+    const monitor = monitorPayload();
+    monitor.instances[0].summary.rebuild_reasons = [["auth_changed", 2]];
+    monitor.instances[0].summary.rebuild_summary = {total: 2, reason: "auth_changed", count: 2};
+    monitor.instances[0].recent_turns = [{
+      recorded_at: "2026-12-20T00:00:00Z",
+      model: "gemini-test",
+      mode: "chat",
+      status: "ok",
+      error_code: null,
+      usage_status: "reported",
+      reused: false,
+      rebuild_reasons: ["auth_changed"],
+      cache_fields_present: {cachedReadTokens: false, cachedWriteTokens: false},
+    }];
+    const ui = await boot(base(), {
+      language,
+      apiGet: async ep => ep === "monitor/status" ? monitor : ep === "monitor/sessions"
+        ? sessionData("sample-auth", rows) : base(),
+    });
+    const toggle = sessionNodes(ui).find(n => n.tag === "button" && (n.textContent === "查看当前会话" || n.textContent === "View current sessions"));
+    assert.ok(toggle, `missing sessions toggle for ${language}`);
+    await toggle.onclick();
+    const texts = sessionNodes(ui).map(n => n.textContent);
+    assert.ok(texts.some(text => text.includes(expectedLabel)), `${language}: expected ${expectedLabel} in ${JSON.stringify(texts)}`);
+    const report = ui.api.buildDiagnosticReport();
+    assert.ok(report.includes("auth_changed×2"), `${language}: expected auth_changed×2 in report`);
+    ui.api.dispose();
+  }
+});

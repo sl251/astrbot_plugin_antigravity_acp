@@ -247,10 +247,10 @@ class AcpClient:
             # 排队期间可能切换登录或关闭连接。检查与写入之间不能让出事件循环。
             if self.failed and not cancelling:
                 raise self.failed
-            if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
-                raise AgyError("TRANSPORT", "AGY 连接已关闭。")
             if obj.get("method") == "session/prompt" and self.pre_prompt_guard is not None:
                 self.pre_prompt_guard()
+            if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
+                raise AgyError("TRANSPORT", "AGY 连接已关闭。")
             try:
                 self.proc.stdin.write(data)
                 if obj.get("method") == "session/prompt":

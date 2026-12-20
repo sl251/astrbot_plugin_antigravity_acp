@@ -3,10 +3,27 @@
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
 _NAMESPACE_RE = re.compile(r"^[0-9a-f]{16}$")
+_MAX_CLEANUP_SCAN_ENTRIES = 1024
+
+
+def _real_dir_stat(entry: os.DirEntry) -> os.stat_result | None:
+    """仅返回真实目录的元数据，显式拒绝符号链接与 Windows 重解析点。"""
+    try:
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            return None
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        return None
+    return info
 
 
 def windows_long_path(path: Path) -> Path:
@@ -64,43 +81,69 @@ def cleanup_stale_dirs(
     stop=None,
     min_age_seconds: float = 3600.0,
     now: float | None = None,
+    max_entries: int = _MAX_CLEANUP_SCAN_ENTRIES,
 ) -> int:
     """清理插件隔离数据根下因异常退出遗留的陈旧临时目录，绝不触碰外部或活跃目录。"""
     root = windows_long_path(root)
-    if not root.exists():
+    try:
+        root_info = os.lstat(root)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(root_info.st_mode) or (
+        getattr(root_info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    ):
         return 0
     current = time.time() if now is None else now
+    budget = max(0, int(max_entries))
+    scanned = 0
     removed = 0
     try:
-        entries = list(os.scandir(root))
+        with os.scandir(root) as root_iter:
+            entries = []
+            for entry in root_iter:
+                if scanned >= budget:
+                    break
+                scanned += 1
+                entries.append(entry)
     except OSError:
         return 0
     for entry in entries:
         if stop is not None and stop.is_set():
             break
         try:
-            if not entry.is_dir(follow_symlinks=False):
+            info = _real_dir_stat(entry)
+            if info is None:
                 continue
             name = entry.name
             if name.startswith(("preflight-", "login-")):
-                if name not in active_names and current - entry.stat(follow_symlinks=False).st_mtime >= min_age_seconds:
+                if name not in active_names and current - info.st_mtime >= min_age_seconds:
                     shutil.rmtree(entry.path, ignore_errors=True)
                     if not os.path.lexists(entry.path):
                         removed += 1
             elif _NAMESPACE_RE.fullmatch(name):
+                if scanned >= budget:
+                    break
                 try:
-                    sub_entries = list(os.scandir(entry.path))
+                    with os.scandir(entry.path) as sub_iter:
+                        sub_entries = []
+                        for sub in sub_iter:
+                            if scanned >= budget:
+                                break
+                            scanned += 1
+                            sub_entries.append(sub)
                 except OSError:
                     continue
                 for sub in sub_entries:
                     if stop is not None and stop.is_set():
                         return removed
                     try:
+                        sub_info = _real_dir_stat(sub)
                         if (
-                            sub.is_dir(follow_symlinks=False)
+                            sub_info is not None
                             and sub.name.startswith("runtime-")
                             and sub.name not in active_names
-                            and current - sub.stat(follow_symlinks=False).st_mtime >= min_age_seconds
+                            and current - sub_info.st_mtime >= min_age_seconds
                         ):
                             shutil.rmtree(sub.path, ignore_errors=True)
                             if not os.path.lexists(sub.path):

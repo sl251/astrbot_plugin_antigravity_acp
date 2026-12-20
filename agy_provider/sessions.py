@@ -430,11 +430,19 @@ class Runtime:
         session.turn_counter = 0
         session.model = ""
         session.closing_previous_client = True
-        await session.close_unlocked()
-        session.closing_previous_client = False
+        try:
+            await session.close_unlocked()
+        finally:
+            session.closing_previous_client = False
+        if self.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        if session.retire_on_release:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
         info = await self.launch_info()
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
+        if session.retire_on_release:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
         has_mcp = bool(snapshot and snapshot.tools)
         read_allowed = bool(
             allow_builtins
@@ -498,6 +506,8 @@ class Runtime:
             session.allow_builtins = bool(allow_builtins)
             if self.stopped:
                 raise AgyError("CLOSED", "插件已停用。")
+            if session.retire_on_release:
+                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
             # 普通聊天的 session/new 已包含目录，避免再分配临时 CLI。
             # 登录切换期间启动的会话不能为新账号填充缓存。
             if not session.temporary and info.identity is not None and start_epoch == self.model_epoch:
@@ -519,7 +529,7 @@ class Runtime:
             if session.client is not None:
                 session.client.invalidate_auth()
             if not session.busy:
-                self._retire(key, session, "auth_changed")
+                self._retire(key, session, None if self.stopped else "auth_changed")
 
     def invalidate_model_cache(self):
         self.model_epoch += 1

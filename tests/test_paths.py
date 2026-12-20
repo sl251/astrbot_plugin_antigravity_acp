@@ -80,6 +80,84 @@ class PathTests(unittest.TestCase):
             self.assertTrue(fresh_rt.exists())
             self.assertTrue(unrelated.exists())
 
+    def test_cleanup_stale_dirs_skips_reparse_points_symlinks_and_bounds_scan(self):
+        import stat
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "secret.txt").write_text("keep", encoding="utf-8")
+
+            # 1. 扫描上限保护：超出 max_entries 的条目不会被继续遍历删除。
+            past = 100000.0
+            for idx in range(5):
+                d = root / f"preflight-{idx}"
+                d.mkdir()
+                os.utime(d, (past, past))
+            removed = cleanup_stale_dirs(root, min_age_seconds=3600.0, now=past + 7200.0, max_entries=2)
+            self.assertEqual(removed, 2)
+            self.assertEqual(len(list(root.iterdir())), 3)
+
+            # 2. 若当前系统允许创建目录软链，验证软链及其外部目标均不被删除或跟随。
+            link_path = root / "preflight-link"
+            ns_link = root / ("c" * 16)
+            try:
+                os.symlink(outside, link_path, target_is_directory=True)
+                os.symlink(outside, ns_link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                cleanup_stale_dirs(root, min_age_seconds=0.0, now=past + 7200.0)
+                self.assertTrue(os.path.lexists(link_path))
+                self.assertTrue(os.path.lexists(ns_link))
+                self.assertTrue((outside / "secret.txt").is_file())
+
+            # 3. 跨平台模拟 Windows 重解析点（如 NTFS junction），确保不跟随也不删除。
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            fake_reparse_entry = SimpleNamespace(
+                name="a" * 16,
+                path=str(outside),
+                is_symlink=lambda: False,
+                is_dir=lambda follow_symlinks=False: True,
+                stat=lambda follow_symlinks=False: SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o700,
+                    st_mtime=past,
+                    st_file_attributes=reparse_flag,
+                ),
+            )
+            fake_preflight_reparse = SimpleNamespace(
+                name="preflight-junction",
+                path=str(outside),
+                is_symlink=lambda: False,
+                is_dir=lambda follow_symlinks=False: True,
+                stat=lambda follow_symlinks=False: SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o700,
+                    st_mtime=past,
+                    st_file_attributes=reparse_flag,
+                ),
+            )
+            real_lstat = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_file_attributes=0)
+            scandir_calls = []
+
+            def fake_scandir(target):
+                scandir_calls.append(str(target))
+                return nullcontext([fake_reparse_entry, fake_preflight_reparse])
+
+            with (
+                patch("agy_provider.paths.os.lstat", return_value=real_lstat),
+                patch("agy_provider.paths.os.scandir", side_effect=fake_scandir),
+                patch("agy_provider.paths.stat.FILE_ATTRIBUTE_REPARSE_POINT", reparse_flag, create=True),
+                patch("agy_provider.paths.shutil.rmtree") as mock_rmtree,
+            ):
+                count = cleanup_stale_dirs(root, min_age_seconds=0.0, now=past + 7200.0)
+            self.assertEqual(count, 0)
+            self.assertEqual(len(scandir_calls), 1)
+            mock_rmtree.assert_not_called()
+            self.assertTrue((outside / "secret.txt").is_file())
+
 
 @unittest.skipUnless(os.name == "nt", "Requires Windows filesystem semantics")
 class WindowsPathTests(unittest.IsolatedAsyncioTestCase):

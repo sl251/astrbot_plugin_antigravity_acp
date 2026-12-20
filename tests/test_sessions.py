@@ -447,7 +447,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_and_shutdown_block_queued_prompt_at_write_lock(self):
         self.use_echo_cli()
         write = AcpClient._write
-        for reason in ("login", "shutdown", "stale"):
+        for reason in ("login", "shutdown", "stale", "stale_exited"):
             runtime = Runtime(Settings(auth_bridge=False), self.root)
             self.addAsyncCleanup(runtime.close)
             waiting = asyncio.Event()
@@ -462,18 +462,27 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(self._run_turn(runtime, normalize([], "one", None, [], 1024)))
                 await asyncio.wait_for(waiting.wait(), 5)
                 client = runtime.sessions["sess-1"].client
+                real_proc = client.proc
                 try:
                     if reason == "shutdown":
                         runtime.stopped = True
                     elif reason == "stale":
                         client.reusable = False
                         client.stderr_diagnostics.append(("NETWORK", "session/prompt"))
+                    elif reason == "stale_exited":
+                        # 即使子进程同时退出并留下 NETWORK stderr，本地撤销仍须保持 CLOSED + no_retry。
+                        client.reusable = False
+                        client.stderr_diagnostics.append(("NETWORK", "session/prompt"))
+                        client.proc = SimpleNamespace(returncode=1, stdin=real_proc.stdin)
                     else:
                         runtime.invalidate_auth()
                 finally:
                     client.write_lock.release()
-                with self.assertRaises(AgyError) as caught:
-                    await task
+                try:
+                    with self.assertRaises(AgyError) as caught:
+                        await task
+                finally:
+                    client.proc = real_proc
                 self.assertEqual(caught.exception.code, "AUTH" if reason == "login" else "CLOSED")
                 if reason != "shutdown":
                     self.assertTrue(caught.exception.no_retry)
@@ -481,6 +490,91 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(client.pre_prompt_guard)
                 self.assertFalse(runtime.sessions)
             await runtime.close()
+        self.assertFalse(any(e["event"] == "prompt" for e in _read_cli_log(self.log_path)))
+
+    async def test_auth_changed_eviction_propagates_to_telemetry_and_cost_report(self):
+        from agy_provider.telemetry import format_cost_report
+
+        self.use_echo_cli()
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.addAsyncCleanup(runtime.close)
+        await self._run_turn(runtime, normalize([], "first", None, [], 1024))
+        self.assertIn("sess-1", runtime.sessions)
+        runtime.invalidate_auth()
+        self.assertNotIn("sess-1", runtime.sessions)
+        await runtime.retiring["sess-1"][1]
+
+        history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply:1"}]
+        await self._run_turn(runtime, normalize(history, "second", None, [], 1024))
+        session = runtime.sessions["sess-1"]
+        self.assertEqual(session.last_turn["reused"], False)
+        self.assertEqual(session.last_turn["primary_reason"], "auth_changed")
+        self.assertEqual(session.last_turn["rebuild_reasons"], ["auth_changed"])
+
+        summary = runtime.telemetry.monitor_summary()
+        self.assertEqual(summary["rebuild_summary"]["reason"], "auth_changed")
+        self.assertIn(["auth_changed", 1], summary["rebuild_reasons"])
+        recent = runtime.telemetry.safe_recent_turns()
+        self.assertEqual(recent[0]["rebuild_reasons"], ["auth_changed"])
+
+        report = format_cost_report(
+            [{
+                "provider_id": "p-auth",
+                "model": "gemini-test",
+                "tools_mode": "chat",
+                "effective_mode": "chat",
+                "summary": runtime.telemetry.summarize(),
+                "pool": runtime.pool_stats(),
+            }],
+            {"session_reuse_mode": "strict", "history_bytes": 160000, "enable_tools": False},
+        )
+        self.assertIn("登录状态变更", report)
+        self.assertNotIn("auth_changed", report)
+
+    async def test_invalidate_auth_during_open_fails_fast_before_home_and_after_new_session(self):
+        self.use_echo_cli()
+
+        # 场景 1：launch_info 期间触发登录失效，应立即中止，不得再创建隔离目录。
+        runtime = Runtime(Settings(auth_bridge=False), self.root / "rt-launch")
+        self.addAsyncCleanup(runtime.close)
+
+        async def discover_then_invalidate(_settings):
+            runtime.invalidate_auth()
+            return LaunchInfo("fake", "1.6.1", False)
+
+        with (
+            patch("agy_provider.sessions.discover", side_effect=discover_then_invalidate),
+            patch("agy_provider.sessions.allocate_home") as alloc,
+            self.assertRaises(AgyError) as caught,
+        ):
+            await self._run_turn(runtime, normalize([], "one", None, [], 1024))
+        self.assertEqual(caught.exception.code, "AUTH")
+        self.assertTrue(caught.exception.no_retry)
+        alloc.assert_not_called()
+        self.assertFalse(runtime.sessions)
+        await runtime.close()
+
+        # 场景 2：new_session 返回瞬间触发登录失效，应在 open() 内立即中止，不再进入 select 或发包。
+        runtime2 = Runtime(Settings(auth_bridge=False), self.root / "rt-new-session")
+        self.addAsyncCleanup(runtime2.close)
+        real_new_session = AcpClient.new_session
+
+        async def new_session_then_invalidate(client, cwd, mcp_servers=None):
+            result = await real_new_session(client, cwd, mcp_servers)
+            runtime2.invalidate_auth()
+            return result
+
+        with (
+            patch.object(AcpClient, "new_session", new_session_then_invalidate),
+            patch("agy_provider.sessions.select", AsyncMock()) as mock_select,
+            self.assertRaises(AgyError) as caught2,
+        ):
+            await self._run_turn(runtime2, normalize([], "two", None, [], 1024))
+        self.assertEqual(caught2.exception.code, "AUTH")
+        self.assertTrue(caught2.exception.no_retry)
+        mock_select.assert_not_called()
+        self.assertFalse(runtime2.sessions)
+        await runtime2.close()
         self.assertFalse(any(e["event"] == "prompt" for e in _read_cli_log(self.log_path)))
 
     async def test_handshake_close_failure_does_not_replace_original_error(self):
