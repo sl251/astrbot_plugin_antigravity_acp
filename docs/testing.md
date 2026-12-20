@@ -186,8 +186,9 @@ git diff --check
   - `Runtime #1` 干净 `close()` 后 `index-v1.json` 存在且 `resume/` 下 `antigravity-oauth-token` 数量为 `0`；`Runtime #2` 成功 `session/resume`（`reused=True`、`history_relation="exact"`、`replay_bytes=0`），调用新 `ToolBroker` 的 `echo_probe` 准确回显口令（`inputTokens=4718`、`cachedReadTokens=22868`、缓存命中率 82.9%）。
   - 修改历史中间消息后 `Runtime #3` 失效并冷重建（`reused=False`、`primary_reason="runtime_restart"`、`replay_bytes=211`）；关闭 `experimental_session_resume` 并调用 `initialize_resume()` 后自动清空残留 `resume/`（`P1_disabled_purged=True`、`NO_LEFTOVER_TMP`）。
   - 较早候选提交 `b470577` 与 `9163a95` 亦完成同流程实机核验，`081d67f` 为包含全部并发/安全加固后的最终复验结果。
-- **Linux 容器 POSIX 专项单测（同容器，提交 `081d67f`）**：
-  - 在隔离目录运行 `tests.test_session_resume`、`tests.test_agy_161_protocol`、`tests.test_onboarding`、`tests.test_architecture_boundaries`、`tests.test_state_ownership`、`tests.test_turn_boundaries` 共 **121 项全通过、0 失败、0 错误、0 跳过**，实跑覆盖 Windows 上跳过的 POSIX 权限位、符号链接、硬链接、FIFO 与 `dir_fd` 安全检查。
+- **Linux 容器 POSIX 专项单测（同容器，提交 `63cdc8f`）**：
+  - 在隔离目录运行 `tests.test_session_resume`、`tests.test_agy_161_protocol`、`tests.test_onboarding`、`tests.test_architecture_boundaries`、`tests.test_state_ownership`、`tests.test_turn_boundaries` 共 **124 项全通过、0 失败、0 错误、0 跳过**（含持续清理失败防重放保留、逆序保存不覆写新绑定与 `16 MiB` 索引字节预算 LRU 淘汰回归），实跑覆盖 Windows 上跳过的 POSIX 权限位、符号链接、硬链接、FIFO 与 `dir_fd` 安全检查。
+  - 注：真实 CLI 1.6.1 隔离端到端复验对应 `081d67f`（其后 `63cdc8f` 仅加固异常保留、逆序保存保护、索引预算与文档契约，未变更 ACP 线协议）。
 - **未验证边界与回滚**：未在原生 Windows/macOS 实测跨重启恢复；未针对 CLI `1.6.1` 做 #41 `read_file` 专项探针；无法在禁读 OAuth 内容前提下检测外部手动 `agy login` 换号；跨平台 `auth.py` 建链与子进程 `cwd` 启动阶段的 OS 级路径 TOCTOU 属平台固有边界，依赖插件数据目录保持私有权限；未覆盖真实 AstrBot 宿主生产重启与 QQ 端到端链路。关闭 `experimental_session_resume`（默认关闭）并重载即可回退并自动清理残留目录。
 
 ## 交付报告
