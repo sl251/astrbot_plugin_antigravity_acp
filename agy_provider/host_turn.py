@@ -50,6 +50,7 @@ class PreparedHostTurn:
     meter: TurnMeter
     claimed_half_open: ProbeLease | None
     queue_deadline: float
+    persistable: bool = True
 
 
 def _field(obj, name):
@@ -216,6 +217,8 @@ async def prepare_host_turn(
 ) -> PreparedHostTurn:
     """标准化宿主请求，前置失败按原工具交接状态结算并阻止重放。"""
     conversation_id = kwargs.get("conversation_id")
+    temporary_run = (isinstance(session_id, str) and session_id.startswith("agy-native-run:")
+                     and not conversation_id)
     key = (
         digest([session_id, conversation_id])
         if session_id or conversation_id
@@ -514,6 +517,7 @@ async def prepare_host_turn(
 
     return PreparedHostTurn(
         key=key,
+        persistable=bool(key is not None and not temporary_run),
         signal=signal,
         approver=approver,
         logical_request_id=logical_request_id,

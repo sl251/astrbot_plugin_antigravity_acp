@@ -23,6 +23,7 @@ export const rebuildReasonLabels = {
   idle_expired: "空闲超时回收",
   pool_evicted: "会话池淘汰",
   manual_rebuild: "手动重建",
+  auth_changed: "登录状态变更",
   runtime_restart: "实例重启",
   cold_start: "冷启动",
   system_changed: "系统提示变更",

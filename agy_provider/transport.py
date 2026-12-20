@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -144,6 +144,15 @@ def image_capability(capabilities):
     return prompt.get("image", False)
 
 
+def _extract_tier_id(result):
+    value = result
+    for key in ("_meta", "antigravity", "tier", "id"):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value if isinstance(value, str) and value.strip() and len(value) <= 128 else None
+
+
 class AcpClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -157,6 +166,9 @@ class AcpClient:
         self._commands_received = asyncio.Event()
         self._pending_commands: dict[str, frozenset[str]] = {}
         self.capabilities: dict = {}
+        self.supports_resume: bool = False
+        self.supports_close: bool = False
+        self.session_tier_id: str | None = None
         self.failed: AgyError | None = None
         self.failure_event = asyncio.Event()
         self.reader: asyncio.Task | None = None
@@ -168,6 +180,7 @@ class AcpClient:
         self.reusable = True
         self.auto_builtin_possible = False
         self.on_auto_builtin = None
+        self.pre_prompt_guard: Callable[[], None] | None = None
         self.initialized = False
         self.verified_read = False
         self.close_lock = asyncio.Lock()
@@ -227,20 +240,35 @@ class AcpClient:
                                   and supports_read(agent.get("version")))
             self.capabilities = result.get("agentCapabilities", {})
             image_capability(self.capabilities)
+            caps = self.capabilities.get("sessionCapabilities")
+            if not isinstance(caps, dict):
+                caps = self.capabilities.get("session_capabilities")
+            if isinstance(caps, dict):
+                self.supports_resume = isinstance(caps.get("resume"), dict) or caps.get("resume") is True
+                self.supports_close = isinstance(caps.get("close"), dict) or caps.get("close") is True
             self.initialized = True
-        except BaseException:
-            await self.close()
+        except BaseException as original:
+            try:
+                await self.close()
+            except Exception:
+                original.add_note("AGY 握手失败后关闭连接异常。")
             raise
 
+    def invalidate_auth(self) -> None:
+        self._fail(AgyError("AUTH", "登录状态已变化，当前会话已失效。", no_retry=True))
+
     async def _write(self, obj: dict, *, cancelling: bool = False) -> None:
-        if self.failed and not cancelling:
-            raise self.failed
-        if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
-            raise AgyError("TRANSPORT", "AGY 连接已关闭。")
         data = (
             json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode()
         async with self.write_lock:
+            # 排队期间可能切换登录或关闭连接。检查与写入之间不能让出事件循环。
+            if self.failed and not cancelling:
+                raise self.failed
+            if obj.get("method") == "session/prompt" and self.pre_prompt_guard is not None:
+                self.pre_prompt_guard()
+            if self.closed or not self.proc or self.proc.returncode is not None or not self.proc.stdin:
+                raise AgyError("TRANSPORT", "AGY 连接已关闭。")
             try:
                 self.proc.stdin.write(data)
                 if obj.get("method") == "session/prompt":
@@ -251,13 +279,15 @@ class AcpClient:
             except (BrokenPipeError, ConnectionError):
                 raise AgyError("TRANSPORT", "AGY 输入管道已关闭。") from None
 
-    async def request(self, method: str, params: dict, timeout: int) -> dict:
+    async def request(self, method: str, params: dict, timeout: float) -> dict:
         self.stage = (
             method
             if method
             in {
                 "initialize",
                 "session/new",
+                "session/resume",
+                "session/close",
                 "session/set_config_option",
                 "session/prompt",
             }
@@ -313,7 +343,36 @@ class AcpClient:
         sid = result.get("sessionId")
         if not isinstance(sid, str) or not sid:
             raise AgyError("PROTOCOL", "AGY 没有返回 sessionId。")
+        return self._bind_session(sid, result)
+
+    async def resume_session(
+        self, session_id: str, cwd: Path, mcp_servers: list | None = None,
+    ) -> dict:
+        result = await self.request(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": mcp_servers or []},
+            self.settings.startup_timeout,
+        )
+        if (not isinstance(result, dict) or result.get("sessionId", session_id) != session_id
+                or not isinstance(result.get("configOptions"), list)):
+            raise AgyError("PROTOCOL", "AGY 恢复会话回执无效。", stage="session/resume")
+        return self._bind_session(session_id, result)
+
+    async def close_session(self, timeout: float = 5.0) -> str:
+        if not self.supports_close:
+            return "unsupported"
+        if not self.alive or not self.session_id:
+            return "failed"
+        try:
+            async with asyncio.timeout(timeout):
+                await self.request("session/close", {"sessionId": self.session_id}, timeout)
+        except Exception:
+            return "failed"
+        return "closed"
+
+    def _bind_session(self, sid: str, result: dict) -> dict:
         self.session_id = sid
+        self.session_tier_id = _extract_tier_id(result)
         self.available_commands = self._pending_commands.get(sid, frozenset())
         self._commands_received.clear()
         if sid in self._pending_commands:

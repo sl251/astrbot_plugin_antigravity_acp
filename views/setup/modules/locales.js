@@ -705,6 +705,7 @@ export const messages = {
   "空闲超时回收": "Idle timeout",
   "会话池淘汰": "Session pool eviction",
   "手动重建": "Manual rebuild",
+  "登录状态变更": "Auth state changed",
   "实例重启": "Instance restarted",
   "冷启动": "Cold start",
   "系统提示变更": "System prompt changed",

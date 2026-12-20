@@ -31,6 +31,7 @@
 | AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 | #98 架构分层边界、状态所有权与单轮清理契约 | `python -m unittest tests.test_architecture_boundaries tests.test_state_ownership tests.test_turn_boundaries -v` |
+| #123 AGY 1.6.1 协议与实验性跨重启会话恢复 | `python -m unittest tests.test_agy_161_protocol tests.test_session_resume tests.test_sessions tests.test_tool_pipeline tests.test_onboarding tests.test_paths -v` |
 
 改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
@@ -165,6 +166,33 @@ git diff --check
 | v0.15.6 / [PR #118](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/118) | `python -m unittest tests.test_mcp_permissions tests.test_tool_pipeline -k bare` 覆盖裸名通知、显式直调权限、工具移除与 MCP relay 回填。 | 未在 #116 报告环境联测。仅凭裸名申请权限仍会被拒绝。 |
 | v0.15.7 / [PR #121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121) | `tests/test_issue119_persisted_user.py`、`tests/test_tool_pipeline.py` 与 `tests/setup.test.mjs` 覆盖持久化副本对齐、隔离缓存与 `host_trim` 提示。 | 未在真实 AstrBot + PC 宿主扩展环境联调验证。 |
 | v0.15.7 / [PR #122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122) | `tests/setup.test.mjs` 与无头 Chrome 沙箱 iframe 覆盖弹窗顶层挂载、禁滤镜契约与背景锁滚。 | 未在原生 Windows 高 DPI + 真实 AstrBot iframe 中复现与复测。 |
+
+### AGY 1.6.1 协议与跨重启恢复验收（#123）
+
+**交付范围与部署前提**。交付 AGY `1.6.1` 协议核验与权限拒绝防重试修复（P0）、默认关闭的实验性跨重启 ACP 会话恢复（P1，`experimental_session_resume=false`）、登录失效同步撤销与发包前检查点严格撤销加固，以及陈旧目录清理的重解析点/符号链接防护。基线为 `856b2459`（v0.15.7），并已同步合并含 #125 的最新 `main`。致谢开源参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索；本实现为原生重构编写，未复制第三方源码。
+
+- **受信任单用户、单账号边界**：插件内登录切换自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并清理 `resume/`；插件外部手动执行 `agy login` 换号属于不受支持的操作（换号前应停服并清理恢复目录）。不读取、复制或哈希 OAuth 凭据，不调用 `login --status` 识别账号。
+- **检查点撤销失败 fail-closed 修复**：针对 `3f02f47` 复现的“锁超时、写入/替换失败、只读/满盘或旧槽位被占用时仍继续发包”问题，发包前 `discard_persisted(..., strict=True)` 须在索引事务内原子删除旧绑定并写入撤销水位；任一撤销失败均直接阻断发送（`CLOSED`，`no_retry=True`）并退役会话，旧运行时延迟保存亦被撤销水位拒绝并销毁。
+- **隐私与磁盘预算边界**：`index-v1.json` 仅存元数据与哈希（受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载可自动清理 `resume/`。
+
+- **协议实测（2026-12-20，`xiaoyu` Linux 容器，官方原生 `/AstrBot/data/tools/agy/antigravity` `1.6.1`，`gemini-4-hydrogen` / `low`）**：
+  - 握手声明 `agentInfo={"name":"Antigravity ACP Server","version":"1.6.1"}`、`sessionCapabilities` 含 `resume/close/load/list/additionalDirectories/fork`、`_meta.antigravity` 含 `tier/systemPrompt.append/autoReview/turnUsage: true`；`available_commands_update` 下发 14 条命令。MCP 建连首帧为 `server/discover`（`2026-07-28`），回 `-32601` 后自动回退 `initialize`（`2025-11-25`）。
+  - 懒加载 MCP 显式携带 `name="call_mcp_tool"`、`kind="execute"`、`ServerName="astrbot"`（无 8 位十六进制后缀），无参 `ping_probe` 的 `Arguments` 与 `tools/call.arguments` 均为 `{}`。提前加载直调显式携带 `name="mcp_astrbot_<wire>"`、`kind="other"` 并附 `toolSummary`。
+  - 权限拒绝后均返回 `stopReason="end_turn"` 且正文为空；纯聊天诱导 `run_command` 时，插件在 `tool_call` 通知阶段即抛 `BuiltinDenied("TOOLS_DISABLED")`（`no_retry=no_fallback=True`）。
+  - `session/close` 返回 `{}` 且不删除磁盘 `.db`/`brain/`/`annotations/`；跨隔离目录 `session/resume` 与不存在 `sessionId` 均返回 `-32603`；无认证目录返回 `-32000`；`session/resume` 重置 `configOptions` 为默认值且会重新加载 `workspace/AGENTS.md`。
+  - 隔离目录内 `agy/antigravity-oauth-token` 符号链接在运行期被 CLI 原子替换为普通文件（不读取内容，仅观测 `lstat` 元数据）；`initialize`/`session/new`/`session/resume`/`usage --json` 均不提供账号/邮箱唯一 ID。
+- **Token 缓存与资源基准对照（同环境）**：
+  - 跨进程 `session/resume` 第 2 轮（含 1 次工具调用）：`inputTokens=4647`、`cachedReadTokens=21337`、`outputTokens=108`、`totalTokens=26092`（缓存命中率 82.1%）；冷重建回放历史对照第 2 轮：`inputTokens=15154`、`cachedReadTokens=10442`、`outputTokens=179`、`totalTokens=25775`。
+  - 零生成资源基准（`initialize` + `session/new`）：单进程 2 会话 `init=312.3ms`、`s1=3134.5ms`、`s2=89.7ms`、`total=3536.5ms`，RSS 1 会话 `251.82 MB` / 2 会话 `260.17 MB`（+8.35 MB）；双独立进程各 1 会话 `init_parallel=624.2ms`、`sessions_parallel=2958.1ms`、`total=3582.2ms`，合计 RSS `510.19 MB`（`257.7 + 252.49 MB`）。
+- **候选代码隔离端到端复验（同容器，提交 `081d67f`，未触碰生产插件与数据）**：
+  - 懒加载 MCP（`echo_probe` + `ping_probe`）与提前加载直调 MCP 均闭环通过（`tool_calls=2`、`status="ok"`）。
+  - 权限拒绝空 `end_turn` 返回 `TOOL_PERMISSION`、`no_retry=True`、`no_fallback=False`、`session_retired=True`。
+  - `Runtime #1` 干净 `close()` 后 `index-v1.json` 存在且 `resume/` 下 `antigravity-oauth-token` 数量为 `0`；`Runtime #2` 成功 `session/resume`（`reused=True`、`history_relation="exact"`、`replay_bytes=0`），调用新 `ToolBroker` 的 `echo_probe` 准确回显口令（`inputTokens=4718`、`cachedReadTokens=22868`、缓存命中率 82.9%）。
+  - 修改历史中间消息后 `Runtime #3` 失效并冷重建（`reused=False`、`primary_reason="runtime_restart"`、`replay_bytes=211`）；关闭 `experimental_session_resume` 并调用 `initialize_resume()` 后自动清空残留 `resume/`（`P1_disabled_purged=True`、`NO_LEFTOVER_TMP`）。
+  - 较早候选提交 `b470577` 与 `9163a95` 亦完成同流程实机核验，`081d67f` 为该次实机复验对应的加固版本（后续收口提交不改 ACP 线协议，经 Windows 全量回归与 Linux POSIX 专项复跑验证）。
+- **Linux 容器 POSIX 专项单测（同容器，提交 `63cdc8f`）**：
+  - 在隔离目录运行 `tests.test_session_resume`、`tests.test_agy_161_protocol`、`tests.test_onboarding`、`tests.test_architecture_boundaries`、`tests.test_state_ownership`、`tests.test_turn_boundaries` 共 **124 项全通过、0 失败、0 错误、0 跳过**（含持续清理失败防重放保留、逆序保存不覆写新绑定与 `16 MiB` 索引字节预算 LRU 淘汰回归），实跑覆盖 Windows 上跳过的 POSIX 权限位、符号链接、硬链接、FIFO 与 `dir_fd` 安全检查。
+  - 注：真实 CLI 1.6.1 隔离端到端复验对应 `081d67f`（其后 `63cdc8f` 仅加固异常保留、逆序保存保护、索引预算与文档契约，未变更 ACP 线协议）。
 
 ## 交付报告
 

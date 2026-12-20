@@ -1,6 +1,7 @@
 """单轮 ACP 执行编排，通过显式状态和依赖注入保持会话池边界。"""
 
 import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -77,6 +78,8 @@ class TurnExecutionState:
     tail: ToolContinuationTail | None = None
     protected_tail: ToolContinuationTail | None = None
     completed: bool = False
+    done_delivered: bool = False
+    persistable: bool = True
     output_seen: bool = False
     failure_exc: BaseException | None = None
     cancelled: bool = False
@@ -213,9 +216,26 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         state.sent_start = start + plan.omitted
         return plan
 
+    resumed = None
+    if (state.persistable and not state.decision.reuse and session.client is None and not state.temporary
+            and not state.continuation and not state.finalizing and not state.late_tool_result
+            and runtime.can_try_resume(state.key, tombstone)):
+        resumed = await runtime.try_resume(
+            session, state.key, state.provider_id, state.request, state.model, state.effort,
+            state.snapshot, allow_builtins=state.allow_builtins, tombstone=tombstone,
+            select_fn=hooks.select,
+        )
+        if resumed:
+            state.decision, _ = resumed
+            state.local_meter.bind_session(session)
     commands = getattr(session.client, "available_commands", ()) if state.decision.reuse else ()
     try:
         plan = prepare(commands)
+        if resumed and any(p["type"] == "text" and "/" in p["text"] for p in plan.current):
+            await session.client.wait_for_available_commands()
+            if runtime.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            plan = prepare(session.client.available_commands)
     except AgyError as exc:
         if exc.code != "INPUT_LIMIT" or state.decision.history_relation != "host_append":
             raise
@@ -341,12 +361,14 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
                     "TOOL_PERMISSION",
                     "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
                     "当前会话未启用工具，请继续正常提问。",
+                    no_retry=True,
                 )
             raise AgyError(
                 "TOOL_PERMISSION",
                 "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
                 "可能是内置工具被拒后 CLI 未将拒绝结果回喂模型；"
                 "请使用已暴露的 AstrBot MCP 工具，或改用纯聊天模式。",
+                no_retry=True,
             )
         raise AgyError("EMPTY", "AGY 没有返回正文。")
     if stripped_notices:
@@ -395,13 +417,16 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
 
 def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHooks):
     """结束工具授权并结算退出，保留一次迟到回填或安排会话退休。"""
+    if (not state.done_delivered or state.cancelled or state.failure_exc is not None
+            or state.local_meter.context["upstream_compaction_detected"] or not state.persistable):
+        session.clear_checkpoint()
     if state.generation_started:
         state.client.on_auto_builtin = None
+        state.client.pre_prompt_guard = None
         state.local_meter.observe_client(state.client)
         state.local_meter.auto_builtin_possible |= getattr(state.client, "auto_builtin_possible", False)
         if state.broker:
             state.broker.end_turn()
-    # 部分输出或取消的轮次不能成为可复用的历史前缀。
     short_circuited = (
         isinstance(state.failure_exc, AgyError) and state.failure_exc.no_retry
         and state.local_meter.finished and not state.local_meter.request_sent
@@ -490,7 +515,7 @@ def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHoo
             status="cancelled" if state.cancelled else "error",
             error_code=error_code,
         )
-        session.retire_on_release = not state.retain_for_late_result
+        session.retire_on_release |= not state.retain_for_late_result
     elif state.local_meter.context["upstream_compaction_detected"]:
         # 交付和宿主工具续轮均已终结，仅在工具副作用完成后退休。
         if not state.temporary and not runtime.stopped:
@@ -507,6 +532,7 @@ async def run_stream_turn(
     snapshot: ToolSnapshot | None = None,
     *,
     hooks: TurnHooks | Callable[[], TurnHooks],
+    persistable: bool = True,
     meter: TurnMeter | None = None,
     provider_id: str = "",
     logical_request_id: str | None = None,
@@ -538,7 +564,7 @@ async def run_stream_turn(
 
     state = TurnExecutionState(
         request=request, key=key, model=model, effort=effort, snapshot=snapshot,
-        local_meter=local_meter, temporary=temporary, provider_id=provider_id,
+        local_meter=local_meter, temporary=temporary, provider_id=provider_id, persistable=persistable,
         logical_request_id=logical_request_id, request_fingerprint=request_fingerprint,
         continuation=continuation, claimed_half_open=claimed_half_open,
         allow_builtins=allow_builtins, host_signal=host_signal,
@@ -546,6 +572,9 @@ async def run_stream_turn(
     )
 
     async with runtime.lease(key or uuid.uuid4().hex, temporary, deadline=queue_deadline) as session:
+        last_wall = getattr(runtime, "last_checkpoint_wall", None)
+        turn_started_wall = max(time.time(), last_wall(state.key)) if callable(last_wall) else time.time()
+        session.persistable = state.persistable
         validate_recovery_gate(runtime, session, state, hooks)
         local_meter.bind_session(session)
         try:
@@ -563,6 +592,24 @@ async def run_stream_turn(
             # 复用客户端在下一轮开始前重置，涵盖生成器尚未写出提示词时的错误。
             session.client.prompt_sent = False
             state.generation_started = True
+            runtime.mark_resume_dirty(session, state.key)
+
+            def check_prompt_ready():
+                if runtime.stopped:
+                    raise AgyError("CLOSED", "插件已停用或重新加载。")
+                if session.auth_generation != runtime.auth_generation:
+                    raise AgyError("AUTH", "登录状态已变化，当前会话已失效，请重试。", no_retry=True)
+                if session.retire_on_release or not getattr(session.client, "reusable", True):
+                    # 本地撤销不能被同时到达的 CLI stderr 重分类为可重试的网络故障。
+                    raise AgyError("CLOSED", "AGY 会话已失效，无法继续发送。", no_retry=True)
+
+            check_prompt_ready()
+            if state.persistable:
+                await runtime.discard_persisted(
+                    state.key, session=session, max_updated_at=turn_started_wall, strict=True,
+                )
+            check_prompt_ready()
+            state.client.pre_prompt_guard = check_prompt_ready
             turn = hooks.tool_events(session.client, state.prompt, session.broker)
             try:
                 async for event in turn:
@@ -585,8 +632,14 @@ async def run_stream_turn(
                     if event.kind == "done":
                         event = finalize_turn_done(runtime, session, state, hooks, event)
                     yield event
+                    if event.kind == "done":
+                        state.done_delivered = True
             finally:
                 await turn.aclose()
+            # 下游已接收终态且事件源正常收尾后，才允许挂起本轮。
+            if (state.persistable and state.completed and state.done_delivered
+                    and not state.local_meter.context["upstream_compaction_detected"]):
+                runtime.checkpoint_resumable(session, state.key, state.provider_id)
         except (asyncio.CancelledError, GeneratorExit) as exc:
             state.cancelled = True
             state.failure_exc = exc
