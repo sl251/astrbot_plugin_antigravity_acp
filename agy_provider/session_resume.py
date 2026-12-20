@@ -1,5 +1,6 @@
 """跨重启会话的脱敏绑定、认证代次和隔离目录管理。"""
 
+import errno
 import hashlib
 import json
 import math
@@ -7,14 +8,18 @@ import os
 import re
 import secrets
 import stat
-import tempfile
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from weakref import WeakValueDictionary
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .messages import digest
 from .paths import remove_tree_robust, windows_long_path
@@ -23,7 +28,10 @@ RESUME_SCHEMA_VERSION = 1
 RESUME_TTL_SECONDS = 86400
 MAX_HOST_EXPECTED_HASHES = 4096
 MAX_PERSISTED_PER_INSTANCE_FLOOR = 16
+_DIR_FD = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+_INDEX_LIMIT = 16 * 1024 * 1024
 _LOCK = threading.RLock()
+_REGISTRY_LOCK = threading.Lock()
 _ACTIVE_BY_ROOT = WeakValueDictionary()
 
 
@@ -44,8 +52,10 @@ def _epoch(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
-def policy_fingerprint(settings, *, allow_builtins, read_allowed, search_allowed, has_mcp) -> str:
+def policy_fingerprint(settings, *, allow_builtins, read_allowed, search_allowed, has_mcp,
+                       guardrails_hash: str = "") -> str:
     return digest({
+        "guardrails_hash": guardrails_hash,
         "agy_customizations_mode": settings.agy_customizations_mode,
         "session_reuse_mode": settings.session_reuse_mode,
         "enable_tools": settings.enable_tools,
@@ -77,21 +87,93 @@ def _safe_parents(path: Path) -> bool:
     return all(_directory(p, private=False) for p in path.absolute().parents)
 
 
-def _bounded_read(path: Path, limit: int) -> bytes:
-    info = path.lstat()
+def _check_directory(info, private):
+    if (not stat.S_ISDIR(info.st_mode) or _link(info)
+            or private and os.name == "posix"
+            and (info.st_uid != os.getuid() or info.st_mode & 0o022)):
+        raise OSError("隔离目录不安全。")
+
+
+@contextmanager
+def _open_dir_nofollow(path: Path, *, private: bool = True):
+    """从锚点逐级打开，系统祖先只允许受保护的根属主目录或带粘滞位的临时目录。"""
+    path = path.absolute()
+    if ".." in path.parts:
+        raise OSError("目录路径无效。")
+    if not _DIR_FD:
+        def checked():
+            if not _safe_parents(path):
+                raise OSError("隔离目录父路径不安全。")
+            info = path.lstat()
+            _check_directory(info, private)
+            return info
+
+        before = checked()
+        try:
+            yield None
+        finally:
+            if not os.path.samestat(before, checked()):
+                raise OSError("隔离目录已变化。")
+        return
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = None
+    system_parent = True
+    try:
+        for index, part in enumerate(path.parts):
+            child = os.open(part, flags, dir_fd=fd)
+            if fd is not None:
+                os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            # 只对系统前缀区分公有目录，进入用户目录后每一级都按私有目录核验。
+            system_parent = (
+                system_parent and index < len(path.parts) - 1 and info.st_uid == 0
+                and (not info.st_mode & 0o022 or (
+                    info.st_mode & stat.S_ISVTX and Path(*path.parts[:index + 1]) in (Path("/tmp"), Path("/var/tmp"))
+                ))
+            )
+            _check_directory(info, private and not system_parent)
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@contextmanager
+def _child_dir(parent, path: Path):
+    if parent is None:
+        with _open_dir_nofollow(path) as fd:
+            yield fd
+        return
+    fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        _check_directory(os.fstat(fd), True)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _regular(info, limit):
     if (_link(info) or not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1 or info.st_size > limit):
-        raise ValueError
+        raise ValueError("文件类型、链接数或长度无效。")
 
-    def opener(name, flags):
-        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0))
 
-    with open(path, "rb", opener=opener) as stream:
-        if os.name == "posix" and not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError
-        data = stream.read(limit + 1)
+def _bounded_read(path: Path, limit: int) -> bytes:
+    with _open_dir_nofollow(path.parent) as fd:
+        name = path if fd is None else path.name
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        _regular(info, limit)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+            finfo = os.fstat(stream.fileno())
+            _regular(finfo, limit)
+            if not os.path.samestat(info, finfo):
+                raise ValueError("文件已变化。")
+            data = stream.read(limit + 1)
     if len(data) > limit:
-        raise ValueError
+        raise ValueError("文件过大。")
     return data
 
 
@@ -105,14 +187,21 @@ def file_sha256(path: Path) -> str | None:
 
 
 def scrub_auth_file(home: Path) -> None:
-    """进程退出后或恢复启动前，仅删除隔离目录中的认证路径。"""
-    home = windows_long_path(home)
-    try:
-        if not _safe_parents(home) or not _directory(home) or not _directory(home / "agy"):
-            raise OSError("隔离认证目录不安全。")
-    except FileNotFoundError:
-        return
-    (home / "agy" / "antigravity-oauth-token").unlink(missing_ok=True)
+    """只移除认证路径本身，允许末级为文件桥建立的符号链接。"""
+    app = windows_long_path(home) / "agy"
+    name = "antigravity-oauth-token"
+    with suppress(FileNotFoundError):
+        with _open_dir_nofollow(app) as fd:
+            if fd is None:
+                target = app / name
+                info = target.lstat()
+                if _link(info) and not stat.S_ISLNK(info.st_mode):
+                    raise OSError("认证路径是未知重解析点。")
+                target.unlink()
+                if os.path.lexists(target):
+                    raise OSError("认证路径仍存在。")
+            else:
+                os.unlink(name, dir_fd=fd)
 
 
 def verify_persisted_home(resume_root: Path, slot_id: str) -> Path | None:
@@ -121,33 +210,150 @@ def verify_persisted_home(resume_root: Path, slot_id: str) -> Path | None:
     root = windows_long_path(resume_root)
     home = root / slot_id
     try:
-        if (not _safe_parents(root)
-                or not all(_directory(p) for p in (root, home, home / "agy", home / "workspace"))
-                or home.resolve(strict=True).parent != root.resolve(strict=True)):
-            return None
-        return home
-    except (OSError, RuntimeError):
+        with _open_dir_nofollow(root) as root_fd, _child_dir(root_fd, home) as fd:
+            with _child_dir(fd, home / "agy"), _child_dir(fd, home / "workspace"):
+                return home
+    except (OSError, ValueError, RuntimeError):
         return None
 
 
-def _write_json(path: Path, data: dict) -> None:
-    if os.name == "nt":
-        # Windows 上临时文件创建可能将目录拒绝访问误当成重名而长时间重试。
-        with os.scandir(path.parent):
+def _write_json(path: Path, data: dict, *, strict=False) -> None:
+    with _open_dir_nofollow(path.parent) as fd:
+        name = path if fd is None else path.name
+        temp = path.with_name("." + secrets.token_hex(16) + ".tmp")
+        if fd is not None:
+            temp = temp.name
+
+        def check_target():
+            with suppress(FileNotFoundError):
+                _regular(os.stat(name, dir_fd=fd, follow_symlinks=False), 1 << 63)
+
+        if strict:
+            check_target()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        handle = os.open(temp, flags, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+                written = os.fstat(stream.fileno())
+            if strict:
+                check_target()
+            if fd is None:
+                if not _safe_parents(path) or not os.path.samestat(written, temp.lstat()):
+                    raise OSError("临时文件已变化。")
+            os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            final = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            _regular(final, 1 << 63)
+            if not os.path.samestat(written, final):
+                raise OSError("写入的文件已变化。")
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=fd)
+
+
+def ensure_strict_settings(home: Path) -> None:
+    """启动旧轨迹之前无条件重建严格权限配置。"""
+    _write_json(windows_long_path(home) / "agy" / "settings.json",
+                {"toolPermission": "strict", "agentMode": ""}, strict=True)
+
+
+def _acquire_file(path, *, blocking):
+    """锁定后核对目录项，避免等候期间锁文件被换掉导致两个持有者。"""
+    while True:
+        with suppress(FileNotFoundError):
+            _regular(path.lstat(), 1)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            info = os.fstat(fd)
+            _regular(info, 1)
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            if os.path.samestat(info, path.lstat()):
+                return fd
+        except FileNotFoundError:
             pass
-    stream = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False,
-    )
-    temp = Path(stream.name)
+        except OSError as exc:
+            os.close(fd)
+            if not blocking and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return None
+            raise
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def _release_file(fd, path=None):
     try:
-        with stream:
-            temp.chmod(0o600)
-            json.dump(data, stream, separators=(",", ":"), allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
+        if path is not None and os.name != "nt":
+            with suppress(OSError):
+                if os.path.samestat(os.fstat(fd), path.lstat()):
+                    path.unlink()
     finally:
-        temp.unlink(missing_ok=True)
+        os.close(fd)
+    if path is not None and os.name == "nt":
+        # 其他进程持有句柄时 Windows 会拒绝删除。
+        with suppress(OSError):
+            path.unlink()
+
+
+def _active_slots(root):
+    with _REGISTRY_LOCK:
+        return _ACTIVE_BY_ROOT.setdefault(root.absolute(), set())
+
+
+class SlotLease:
+    """从分配或消费到子进程及目录清理结束，独占槽位。"""
+
+    def __init__(self, path, slot_id, active, fd):
+        self.path, self.slot_id, self.active, self.fd = path, slot_id, active, fd
+
+    @classmethod
+    def try_acquire(cls, resume_root, slot_id):
+        if not is_safe_slot_id(slot_id):
+            raise ValueError("槽位名称无效。")
+        root = windows_long_path(resume_root)
+        with _LOCK:
+            active = _active_slots(root)
+            if slot_id in active:
+                return None
+            path = root / f".{slot_id}.lock"
+            fd = _acquire_file(path, blocking=False)
+            if fd is None:
+                return None
+            active.add(slot_id)
+            return cls(path, slot_id, active, fd)
+
+    def release(self):
+        with _LOCK:
+            if self.fd is not None:
+                fd, self.fd = self.fd, None
+                self.active.discard(self.slot_id)
+                _release_file(fd, self.path)
+
+
+@contextmanager
+def _epoch_lock(data_root):
+    with _LOCK:
+        root = windows_long_path(data_root)
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not _safe_parents(root) or not _directory(root):
+            raise OSError("认证代次目录不安全。")
+        fd = _acquire_file(root / ".auth-epoch.lock", blocking=True)
+        try:
+            yield root / "auth-epoch-v1.json"
+        finally:
+            _release_file(fd)
+
+
+def _new_epoch(path):
+    epoch = secrets.token_hex(16)
+    _write_json(path, {"epoch": epoch})
+    return epoch
 
 
 class AuthEpochStore:
@@ -155,27 +361,19 @@ class AuthEpochStore:
 
     @staticmethod
     def rotate_epoch(data_root: Path) -> str:
-        with _LOCK:
-            root = windows_long_path(data_root)
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if not _safe_parents(root) or not _directory(root):
-                raise OSError("认证代次目录不安全。")
-            epoch = secrets.token_hex(16)
-            _write_json(root / "auth-epoch-v1.json", {"epoch": epoch})
-            return epoch
+        with _epoch_lock(data_root) as path:
+            return _new_epoch(path)
 
     @staticmethod
     def current_epoch(data_root: Path) -> str:
-        with _LOCK:
-            root = windows_long_path(data_root)
+        with _epoch_lock(data_root) as path:
             try:
-                if _safe_parents(root) and _directory(root):
-                    data = json.loads(_bounded_read(root / "auth-epoch-v1.json", 1024))
-                    if isinstance(data, dict) and _epoch(data.get("epoch")):
-                        return data["epoch"]
+                data = json.loads(_bounded_read(path, 1024))
+                if isinstance(data, dict) and _epoch(data.get("epoch")):
+                    return data["epoch"]
             except (OSError, ValueError, RecursionError):
                 pass
-            return AuthEpochStore.rotate_epoch(root)
+            return _new_epoch(path)
 
 
 current_epoch = AuthEpochStore.current_epoch
@@ -281,7 +479,7 @@ def _remove(path: Path) -> None:
 
 
 class ResumeStore:
-    """同一进程共享锁，索引原子替换后才发布内存视图。"""
+    """在进程内和跨进程锁内完成索引事务，槽位租约独立于事务。"""
 
     def __init__(self, resume_root: Path, *, max_slots: int = 16, clock=time.time):
         self.root = windows_long_path(resume_root)
@@ -289,8 +487,7 @@ class ResumeStore:
         self.max_slots = max_slots
         self.clock = clock
         # 热重载期间两个运行时可能短暂重叠，清理孤儿时必须保留双方在用的目录。
-        with _LOCK:
-            self.active_slots = _ACTIVE_BY_ROOT.setdefault(self.root.absolute(), set())
+        self.active_slots = _active_slots(self.root)
         self._records = {}
         self._revision = None
 
@@ -302,23 +499,44 @@ class ResumeStore:
                 raise OSError("恢复目录的父路径不安全。")
             if _directory(self.root):
                 return True
-            _remove(self.root)
+            if _link(self.root.lstat()):
+                _remove(self.root)
+            else:
+                raise OSError("恢复目录不安全。")
         except FileNotFoundError:
             pass
         if create:
-            self.root.mkdir(mode=0o700)
+            self.root.mkdir(mode=0o700, exist_ok=True)
+            if not _directory(self.root):
+                raise OSError("恢复目录不安全。")
         return create
 
+    @contextmanager
+    def _transaction(self, *, create=False, purge=False, load=True):
+        with _LOCK:
+            if not self._root_ready(create=create):
+                self._records, self._revision = {}, None
+                yield False
+                return
+            path = self.root / ".index.lock"
+            fd = _acquire_file(path, blocking=True)
+            try:
+                if load and not purge:
+                    self._load()
+                yield True
+            finally:
+                _release_file(fd, path if purge else None)
+                if purge:
+                    with suppress(OSError):
+                        self.root.rmdir()
+
     def _load(self):
-        if not self._root_ready():
-            self._records, self._revision = {}, None
-            return
         try:
             info = self.index.lstat()
             revision = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
             if self._revision == revision and not _link(info):
                 return
-            data = json.loads(_bounded_read(self.index, 64 * 1024 * 1024))
+            data = json.loads(_bounded_read(self.index, _INDEX_LIMIT))
             if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
                     or data["schema_version"] != RESUME_SCHEMA_VERSION
                     or not isinstance(data.get("records"), dict)):
@@ -344,91 +562,155 @@ class ResumeStore:
             self._commit({})
 
     def _commit(self, records):
-        self._root_ready(create=True)
         _write_json(self.index, {
             "schema_version": RESUME_SCHEMA_VERSION,
             "records": {key: record.to_dict() for key, record in records.items()},
         })
         self._records, self._revision = records, None
 
-    def allocate_slot(self) -> tuple[str, Path]:
-        with _LOCK:
-            self._root_ready(create=True)
+    def allocate_slot(self) -> tuple[str, Path, SlotLease]:
+        with self._transaction(create=True, load=False):
             slot = "slot-" + uuid.uuid4().hex
             home = self.root / slot
-            home.mkdir(mode=0o700)
-            return slot, home
+            lease = SlotLease.try_acquire(self.root, slot)
+            if lease is None:
+                raise OSError("恢复槽位已占用。")
+            try:
+                home.mkdir(mode=0o700)
+                return slot, home, lease
+            except BaseException:
+                lease.release()
+                raise
 
     def get(self, session_key: str) -> PersistedSessionRecord | None:
-        with _LOCK:
-            self._load()
-            return self._records.get(session_key)
+        with self._transaction():
+            record = self._records.get(session_key)
+            if record:
+                lease = SlotLease.try_acquire(self.root, record.slot_id)
+                if lease:
+                    lease.release()
+                    return record
+            return None
+
+    def consume(self, session_key: str):
+        """获得生命周期锁后再撤销索引，避免重复消费。"""
+        with self._transaction():
+            record = self._records.get(session_key)
+            if not record:
+                return None
+            lease = SlotLease.try_acquire(self.root, record.slot_id)
+            if not lease:
+                return None
+            try:
+                records = self._records.copy()
+                del records[session_key]
+                self._commit(records)
+                return record, lease
+            except BaseException:
+                lease.release()
+                raise
 
     def save(self, record: PersistedSessionRecord, *, protected_slots=frozenset()) -> list[str]:
-        with _LOCK:
+        with self._transaction(create=True), ExitStack() as held:
             record = PersistedSessionRecord.from_dict(record.to_dict())
             if record is None:
                 raise ValueError("恢复绑定格式无效。")
-            self._load()
             records = self._records.copy()
             previous = records.pop(record.session_key, None)
             if any(item.slot_id == record.slot_id for item in records.values()):
                 raise ValueError("恢复槽位已绑定。")
             records[record.session_key] = record
             evicted = []
-            if previous and previous.slot_id != record.slot_id and previous.slot_id not in protected_slots:
-                evicted.append(previous.slot_id)
+
+            def reserve(slot):
+                if slot in protected_slots:
+                    return False
+                lease = SlotLease.try_acquire(self.root, slot)
+                if lease is None:
+                    return False
+                held.callback(lease.release)
+                evicted.append(slot)
+                return True
+
+            if previous and previous.slot_id != record.slot_id and not reserve(previous.slot_id):
+                raise ValueError("旧槽位正在使用，不能覆盖绑定。")
             for item in sorted(records.values(), key=lambda item: item.updated_at):
                 if len(records) <= self.max_slots:
                     break
-                if item.slot_id not in protected_slots:
+                if item.slot_id != record.slot_id and reserve(item.slot_id):
                     del records[item.session_key]
-                    evicted.append(item.slot_id)
             self._commit(records)
             for slot in evicted:
-                self.delete_slot_dir(slot)
+                _remove(self.root / slot)
             return evicted
 
-    def delete(self, session_key: str, *, delete_dir: bool = True, slot_id: str | None = None) -> bool:
-        with _LOCK:
-            self._load()
+    def delete(self, session_key: str, *, delete_dir: bool = True,
+               slot_id: str | None = None, owner: SlotLease | None = None) -> bool:
+        with self._transaction() as ready:
+            if not ready:
+                return False
             record = self._records.get(session_key)
             if record and (slot_id is None or record.slot_id == slot_id):
-                records = self._records.copy()
-                del records[session_key]
-                self._commit(records)
-                if delete_dir:
-                    self.delete_slot_dir(record.slot_id)
-                return True
+                owned = (not delete_dir and owner is not None and owner.fd is not None
+                         and owner.slot_id == record.slot_id and owner.path.parent == self.root)
+                lease = None if owned else SlotLease.try_acquire(self.root, record.slot_id)
+                if not owned and not lease:
+                    return False
+                try:
+                    records = self._records.copy()
+                    del records[session_key]
+                    self._commit(records)
+                    if delete_dir:
+                        _remove(self.root / record.slot_id)
+                    return True
+                finally:
+                    if lease:
+                        lease.release()
             if (delete_dir and is_safe_slot_id(slot_id)
                     and not any(r.slot_id == slot_id for r in self._records.values())):
-                self.delete_slot_dir(slot_id)
-                return True
+                return self._remove_idle(slot_id)
             return False
 
+    def _remove_idle(self, slot):
+        lease = SlotLease.try_acquire(self.root, slot)
+        if not lease:
+            return False
+        try:
+            _remove(self.root / slot)
+            return True
+        finally:
+            lease.release()
+
     def delete_slot_dir(self, slot_id: str) -> None:
-        with _LOCK:
-            if is_safe_slot_id(slot_id) and self._root_ready():
-                _remove(self.root / slot_id)
-                with suppress(OSError):
-                    self.root.rmdir()
+        if is_safe_slot_id(slot_id):
+            with self._transaction() as ready:
+                if ready:
+                    self._remove_idle(slot_id)
+
+    def _clean_slots(self, protected):
+        removed = 0
+        for path in list(self.root.iterdir()):
+            name = path.name
+            if is_safe_slot_id(name) and name not in protected:
+                removed += self._remove_idle(name)
+            elif name.startswith(".slot-") and name.endswith(".lock"):
+                slot = name[1:-5]
+                if is_safe_slot_id(slot) and not os.path.lexists(self.root / slot):
+                    lease = SlotLease.try_acquire(self.root, slot)
+                    if lease:
+                        lease.release()
+        return removed
 
     def purge_all(self, *, active_slots=frozenset()) -> None:
-        with _LOCK:
-            self._records, self._revision = {}, None
-            if os.path.lexists(self.root) and _safe_parents(self.root):
-                if active_slots and _directory(self.root):
-                    # 登录切换立即撤销所有绑定，仍被子进程占用的目录由退役路径删除。
-                    for path in self.root.iterdir():
-                        if path.name not in active_slots:
-                            _remove(path)
-                else:
-                    _remove(self.root)
+        with self._transaction(purge=True) as ready:
+            if ready:
+                self._records, self._revision = {}, None
+                _remove(self.index)
+                self._clean_slots(active_slots)
 
     def prune_expired(self, *, active_slots=frozenset(), now: float | None = None) -> int:
-        with _LOCK:
-            self._load()
-            if not self._root_ready():
+        with self._transaction() as ready:
+            if not ready:
                 return 0
             now = self.clock() if now is None else now
             kept = {
@@ -439,9 +721,4 @@ class ResumeStore:
             if len(kept) != len(self._records):
                 self._commit(kept)
             protected = active_slots | {r.slot_id for r in kept.values()}
-            removed = 0
-            for path in self.root.iterdir():
-                if path.name.startswith("slot-") and path.name not in protected:
-                    _remove(path)
-                    removed += 1
-            return removed
+            return self._clean_slots(protected)

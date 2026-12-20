@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -18,6 +19,7 @@ from tests import astrbot_stub
 from tests.fixture_env import fake_cli_controls
 from tests.test_tools_mode import _load_provider_module, _tool
 
+from agy_provider import session_resume
 from agy_provider.config import Settings
 from agy_provider.errors import AgyError, classified_error
 from agy_provider.messages import digest, normalize
@@ -27,11 +29,12 @@ from agy_provider.process import LaunchInfo
 from agy_provider.session_admin import rebuild_session, session_snapshot
 from agy_provider.session_policy import check_persisted_reuse, match_persisted_binding
 from agy_provider.session_resume import (
-    MAX_HOST_EXPECTED_HASHES, RESUME_TTL_SECONDS, PersistedSessionRecord, ResumeStore,
-    current_epoch, file_sha256, is_safe_session_id, is_safe_slot_id, is_sha256_hex,
+    MAX_HOST_EXPECTED_HASHES, RESUME_TTL_SECONDS, PersistedSessionRecord, ResumeStore, SlotLease,
+    current_epoch, ensure_strict_settings, file_sha256, is_safe_session_id, is_safe_slot_id, is_sha256_hex,
     rotate_epoch, scrub_auth_file, verify_persisted_home,
 )
 from agy_provider.sessions import Runtime, Session
+from agy_provider.tool_turn import chat_events
 from agy_provider.tools import PendingCall, ToolSnapshot
 from agy_provider.transport import AcpClient, Event, _extract_tier_id
 
@@ -118,7 +121,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             await runtime.close()
             self.assertFalse(runtime.resume_root.exists())
         home = await self.suspend()
-        self.runtime(experimental_session_resume=False)
+        await self.runtime(experimental_session_resume=False).initialize_resume()
         self.assertFalse(home.parent.exists())
 
     async def test_restart_restores_model_effort_and_new_broker_without_replay(self):
@@ -204,11 +207,13 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with patch.object(client, "request", side_effect=blocked) as send:
-            await client.close_session()
+            self.assertEqual(await client.close_session(), "unsupported")
             send.assert_not_called()
             client.supports_close = True
-            await asyncio.wait_for(client.close_session(0.01), 1)
+            self.assertEqual(await asyncio.wait_for(client.close_session(0.01), 1), "failed")
             send.assert_awaited_once_with("session/close", {"sessionId": "sid"}, 0.01)
+        with patch.object(client, "request", return_value={}):
+            self.assertEqual(await client.close_session(), "closed")
 
     async def test_record_validation_and_binding_priority(self):
         await self.suspend()
@@ -257,7 +262,8 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         original = store.get(KEY)
         slots = []
         for i in (1, 2):
-            slot, path = store.allocate_slot()
+            slot, path, lease = store.allocate_slot()
+            lease.release()
             slots.append(slot)
             (path / "agy").mkdir()
             (path / "workspace").mkdir()
@@ -309,7 +315,8 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_sha256_hex(invalid))
         self.assertTrue(is_safe_session_id("a.B-_1"))
         store = ResumeStore(self.root / "resume")
-        slot, home = store.allocate_slot()
+        slot, home, lease = store.allocate_slot()
+        lease.release()
         self.assertIsNone(verify_persisted_home(store.root, slot))
         (home / "agy").mkdir()
         (home / "workspace").mkdir()
@@ -344,7 +351,8 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         store = ResumeStore(self.root / "resume")
         store.root.symlink_to(target, target_is_directory=True)
         store.purge_all()
-        slot, home = store.allocate_slot()
+        slot, home, lease = store.allocate_slot()
+        lease.release()
         (home / "agy").mkdir()
         (home / "workspace").symlink_to(target, target_is_directory=True)
         self.assertIsNone(verify_persisted_home(store.root, slot))
@@ -398,15 +406,19 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.lexists(auth))
 
     async def test_scrub_or_save_failure_destroys_home(self):
-        for target in ("scrub", "save"):
+        for target in ("scrub", "save", "callback"):
             runtime = self.runtime()
             session = await self.turn(runtime)
             home = session.home
             (home / "agy" / AUTH_NAME).touch()
-            failure = (patch("agy_provider.sessions.scrub_auth_file", side_effect=OSError())
-                       if target == "scrub" else patch.object(runtime.resume_store, "save", side_effect=OSError()))
-            with failure:
+            failure = {
+                "scrub": patch("agy_provider.sessions.scrub_auth_file", side_effect=PermissionError()),
+                "save": patch.object(runtime.resume_store, "save", side_effect=ValueError()),
+                "callback": patch("agy_provider.sessions.file_sha256", side_effect=RuntimeError()),
+            }[target]
+            with failure, patch.object(runtime.resume_store, "delete", side_effect=PermissionError()):
                 await runtime.close()
+            self.assertFalse(runtime._active_resume_slots)
             self.assertFalse(home.exists())
             self.assertIsNone(runtime.resume_store.get(KEY))
 
@@ -530,7 +542,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         home = await self.suspend()
         runtime = self.runtime()
         active = await self.turn(runtime, key=digest("其他"))
-        service = SimpleNamespace(root=self.root, auth_epoch=0, cached_models=[],
+        service = SimpleNamespace(root=self.root, settings=self.settings, auth_epoch=0, cached_models=[],
                                   efforts_by_model={}, quota=Mock())
         epoch = current_epoch(self.root)
         old_runtime = SimpleNamespace(invalidate_model_cache=Mock())
@@ -538,6 +550,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(runtime=runtime), SimpleNamespace(runtime=old_runtime),
         ]):
             Onboarding._auth_changed(service)
+        await runtime.initialize_resume()
         self.assertNotEqual(epoch, current_epoch(self.root))
         self.assertFalse(active.resume_clean)
         self.assertIsNone(active.resume_pending_record)
@@ -650,11 +663,13 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(runtime.resume_store.get(KEY))
         self.assertFalse(home.exists())
         # 宿主强制退出时可能留下未登记的目录，重启只能清理。
-        _, orphan = runtime.resume_store.allocate_slot()
+        _, orphan, lease = runtime.resume_store.allocate_slot()
+        lease.release()
         (orphan / "agy").mkdir()
         (orphan / "agy" / AUTH_NAME).touch()
         (orphan / "workspace").mkdir()
         restarted = self.runtime()
+        await restarted.initialize_resume()
         self.assertFalse(orphan.exists())
         await self.turn(restarted, request(self.history))
         self.assertEqual(len(self.events("resume")), 1)
@@ -718,3 +733,477 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                 await second.terminate()
                 self.assertFalse(list(second.runtime.resume_root.glob("slot-*")))
         self.assertEqual(len(self.events("resume")), 2)
+
+    async def test_interrupted_done_never_publishes_checkpoint(self):
+        for error in (None, asyncio.CancelledError(), RuntimeError()):
+            with self.subTest(error=error):
+                runtime = self.runtime()
+                source = runtime.stream(request(), KEY, "gemini-test", "high")
+                async for event in source:
+                    if event.kind == "done":
+                        break
+                self.assertEqual(event.kind, "done")
+                session = runtime.sessions[KEY]
+                home = session.home
+                self.assertFalse(session.resume_clean)
+                if error is None:
+                    await source.aclose()
+                else:
+                    with self.assertRaises(type(error)):
+                        await source.athrow(error)
+                self.assertIsNone(session.resume_pending_record)
+                self.assertFalse(session.resume_clean or session.persist_on_close)
+                await runtime.close()
+                self.assertFalse(home.exists())
+                self.assertIsNone(runtime.resume_store.get(KEY))
+
+    async def test_source_failure_after_done_and_busy_shutdown(self):
+        async def failed_source(*args):
+            yield Event("text", "合成输出")
+            yield Event("done", result={"stopReason": "end_turn"})
+            raise RuntimeError()
+
+        runtime = self.runtime()
+        with patch("agy_provider.sessions.tool_events", failed_source), self.assertRaises(RuntimeError):
+            await self.turn(runtime)
+        self.assertFalse(runtime.sessions[KEY].resume_clean)
+        await runtime.close()
+        for reason in ("pool_evicted", "idle_expired", None):
+            runtime = self.runtime()
+            session = await self.turn(runtime)
+            home = session.home
+            session.busy = True
+            if reason is None:
+                await runtime.close()
+            else:
+                await runtime._retire(KEY, session, reason)
+            self.assertFalse(home.exists())
+            self.assertIsNone(runtime.resume_store.get(KEY))
+            await runtime.close()
+
+    async def test_index_failure_does_not_block_shutdown_or_prompt(self):
+        runtime = self.runtime()
+        first = await self.turn(runtime)
+        with patch.object(runtime.resume_store, "delete", side_effect=PermissionError()) as failing:
+            second = await self.turn(runtime, key=digest("其他"))
+            for session in (first, second):
+                (session.home / "agy" / AUTH_NAME).touch()
+                session.retire_on_release = True
+            homes = [first.home, second.home]
+            clients = [first.client, second.client]
+            closer = runtime._retire(KEY, first)
+            self.assertFalse(first.resume_clean or first.persist_on_close)
+            self.assertIsNone(first.resume_pending_record)
+            await runtime.close()
+            await closer
+            self.assertGreaterEqual(failing.call_count, 3)
+        self.assertTrue(all(not client.alive for client in clients))
+        self.assertTrue(all(not home.exists() for home in homes))
+        self.assertFalse(runtime._active_resume_slots)
+
+    async def test_resume_replaces_settings_before_cli_start(self):
+        for missing in (True, False):
+            home = await self.suspend()
+            settings = home / "agy" / "settings.json"
+            if missing:
+                settings.unlink()
+            else:
+                settings.write_text('{"toolPermission":"unsafe"}', encoding="utf-8")
+            start = AcpClient.start
+
+            async def checked(client, argv, cwd):
+                self.assertEqual(cwd, home / "workspace")
+                self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
+                                 {"toolPermission": "strict", "agentMode": ""})
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+                await start(client, argv, cwd)
+
+            runtime = self.runtime()
+            with patch.object(AcpClient, "start", checked):
+                restored = await self.turn(runtime, request(self.history))
+            self.assertEqual(restored.home, home)
+            await runtime.close()
+
+    async def test_settings_symlink_and_guardrails_change_reject_resume(self):
+        home = await self.suspend()
+        runtime = self.runtime()
+        with patch("agy_provider.sessions._guardrails", return_value="已更新的护栏"):
+            cold = await self.turn(runtime, request(self.history))
+        self.assertNotEqual(cold.home, home)
+        self.assertFalse(home.exists())
+        await runtime.close()
+        home = await self.suspend()
+        target = self.root / "outside.json"
+        target.write_text("保持原样", encoding="utf-8")
+        settings = home / "agy" / "settings.json"
+        settings.unlink()
+        try:
+            settings.symlink_to(target)
+        except OSError:
+            if os.name == "nt":
+                self.skipTest("当前 Windows 用户无创建符号链接的权限")
+            raise
+        with self.assertRaises((OSError, ValueError)):
+            ensure_strict_settings(home)
+        cold = await self.turn(self.runtime(), request(self.history))
+        self.assertNotEqual(cold.home, home)
+        self.assertFalse(home.exists())
+        self.assertEqual(target.read_text(encoding="utf-8"), "保持原样")
+        self.assertFalse(self.events("resume"))
+
+    async def test_windows_read_checks_open_handle_before_reading(self):
+        path = self.root / "AGENTS.md"
+        path.write_bytes(b"abc")
+        original = os.path.samestat
+
+        def mismatch(left, right):
+            return stat.S_ISDIR(left.st_mode) and original(left, right)
+
+        with patch.object(session_resume, "_DIR_FD", False):
+            self.assertIsNotNone(file_sha256(path))
+            with patch("os.path.samestat", side_effect=mismatch):
+                self.assertIsNone(file_sha256(path))
+            for changes in ({"st_size": 1025}, {"st_nlink": 2}, {"st_mode": stat.S_IFDIR}):
+                info = SimpleNamespace(**dict({"st_size": 3, "st_nlink": 1, "st_mode": stat.S_IFREG},
+                                             **changes))
+                with patch("os.fstat", return_value=info), self.assertRaises(ValueError):
+                    session_resume._bounded_read(path, 1024)
+
+    @unittest.skipUnless(session_resume._DIR_FD, "需要 POSIX 目录描述符和无跟随标志")
+    async def test_posix_operations_stay_on_open_directory(self):
+        home = await self.suspend()
+        app = home / "agy"
+        moved = home / "original"
+        outside = self.root / "outside"
+        outside.mkdir()
+        (app / AUTH_NAME).touch()
+        (outside / AUTH_NAME).touch()
+        unlink = os.unlink
+
+        def swap(name, *, dir_fd=None):
+            self.assertEqual(name, AUTH_NAME)
+            self.assertIsNotNone(dir_fd)
+            app.rename(moved)
+            app.symlink_to(outside, target_is_directory=True)
+            unlink(name, dir_fd=dir_fd)
+
+        with patch("os.unlink", side_effect=swap):
+            scrub_auth_file(home)
+        self.assertTrue((outside / AUTH_NAME).exists())
+        self.assertFalse((moved / AUTH_NAME).exists())
+        self.assertIsNone(verify_persisted_home(home.parent, home.name))
+        with self.assertRaises(OSError):
+            ensure_strict_settings(home)
+        self.assertFalse((outside / "settings.json").exists())
+        app.unlink()
+        moved.rename(app)
+        with (patch("os.open", wraps=os.open) as opened,
+              patch("os.replace", wraps=os.replace) as replaced):
+            ensure_strict_settings(home)
+            self.assertIsNotNone(file_sha256(home / "workspace" / "AGENTS.md"))
+            self.assertEqual(verify_persisted_home(home.parent, home.name), home)
+        self.assertTrue(all(call.args[1] & os.O_NOFOLLOW for call in opened.call_args_list))
+        relative = replaced.call_args.kwargs
+        self.assertIsNotNone(relative["src_dir_fd"])
+        self.assertEqual(relative["src_dir_fd"], relative["dst_dir_fd"])
+
+    async def test_two_processes_cannot_consume_or_delete_live_slots(self):
+        home = await self.suspend()
+        common = """
+import sys
+from pathlib import Path
+from agy_provider.session_resume import ResumeStore, SlotLease
+root, slot, key = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+store = ResumeStore(root, max_slots=1)
+"""
+        holder = common + """
+lease = SlotLease.try_acquire(root, slot)
+assert lease is not None
+assert SlotLease.try_acquire(root, slot) is None
+orphan, path, active = store.allocate_slot()
+try:
+    print(orphan, flush=True)
+    sys.stdin.readline()
+finally:
+    active.release()
+    lease.release()
+"""
+        contender = common + """
+from dataclasses import replace
+import json
+from agy_provider.session_resume import PersistedSessionRecord
+orphan = sys.argv[4]
+assert SlotLease.try_acquire(root, slot) is None
+assert store.get(key) is None
+assert store.consume(key) is None
+assert not store.delete(key)
+record = PersistedSessionRecord.from_dict(json.loads(store.index.read_bytes())["records"][key])
+new, path, lease = store.allocate_slot()
+try:
+    assert not store.save(replace(record, slot_id=new, session_key="b" * 64))
+    assert store.prune_expired(now=record.expires_at + 1) == 0
+    store.purge_all()
+    assert all((root / item).is_dir() for item in (slot, orphan, new))
+finally:
+    lease.release()
+"""
+        async def child(script, *extra):
+            return await asyncio.create_subprocess_exec(
+                sys.executable, "-S", "-c", script, str(home.parent), home.name, KEY, *extra,
+                cwd=Path(__file__).resolve().parents[1], stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+
+        first = await child(holder)
+        try:
+            orphan = (await asyncio.wait_for(first.stdout.readline(), 15)).decode().strip()
+            self.assertTrue(is_safe_slot_id(orphan))
+            second = await child(contender, orphan)
+            try:
+                _, errors = await asyncio.wait_for(second.communicate(), 20)
+                self.assertEqual(second.returncode, 0, errors.decode(errors="replace"))
+            finally:
+                if second.returncode is None:
+                    second.kill()
+                    await second.wait()
+            self.assertIsNone(first.returncode)
+            self.assertTrue(home.exists())
+        finally:
+            first.stdin.close()
+            await asyncio.wait_for(first.wait(), 15)
+        self.assertEqual(first.returncode, 0)
+        store = ResumeStore(home.parent)
+        lease = SlotLease.try_acquire(home.parent, home.name)
+        self.assertIsNotNone(lease)
+        try:
+            self.assertIsNone(await asyncio.to_thread(SlotLease.try_acquire, home.parent, home.name))
+        finally:
+            lease.release()
+        stale = home.parent / (".slot-" + "c" * 32 + ".lock")
+        stale.touch()
+        self.assertEqual(store.prune_expired(), 3)
+        self.assertFalse(stale.exists())
+        self.assertFalse(list(home.parent.glob(".slot-*.lock")))
+
+    async def test_close_timeout_discards_clean_home(self):
+        runtime = self.runtime()
+        session = await self.turn(runtime, tools=snapshot())
+        client, home = session.client, session.home
+
+        async def blocked(*args):
+            await asyncio.Event().wait()
+
+        close = client.close_session
+
+        async def timed_close():
+            return await close(0.01)
+
+        with (patch.object(client, "request", side_effect=blocked),
+              patch.object(client, "close_session", side_effect=timed_close) as closing,
+              patch.object(runtime.resume_store, "save") as save):
+            await runtime.close()
+            closing.assert_awaited_once()
+            save.assert_not_called()
+        self.assertIsNone(session.broker)
+        self.assertFalse(client.alive)
+        self.assertFalse(home.exists())
+        self.assertIsNone(runtime.resume_store.get(KEY))
+
+    async def test_asymmetric_tier_is_never_resumed(self):
+        for missing_record in (True, False):
+            home = await self.suspend()
+            runtime = self.runtime()
+            store = runtime.resume_store
+            record = store.get(KEY)
+            if missing_record:
+                store.save(replace(record, tier_id=None))
+            with patch("agy_provider.transport._extract_tier_id",
+                       return_value="initial" if missing_record else None):
+                fresh = await self.turn(runtime, request(self.history))
+            self.assertEqual(fresh.turn_counter, 1)
+            self.assertNotEqual(fresh.home, home)
+            self.assertFalse(home.exists())
+            await runtime.close()
+        self.assertEqual(len(self.events("resume")), 2)
+
+    async def test_resume_rethrows_region_and_replay_barriers(self):
+        for error in (AgyError("REGION", "地区受限"),
+                      AgyError("UPSTREAM", "禁止重试", no_retry=True),
+                      AgyError("PROTOCOL", "禁止回退", no_fallback=True)):
+            home = await self.suspend()
+            runtime = self.runtime()
+            with (patch.object(AcpClient, "resume_session", side_effect=error),
+                  patch.object(runtime, "open") as cold, self.assertRaises(AgyError) as caught):
+                await self.turn(runtime, request(self.history))
+            self.assertIs(caught.exception, error)
+            cold.assert_not_called()
+            self.assertFalse(home.exists())
+            self.assertFalse(runtime._active_resume_slots)
+            await runtime.close()
+
+    async def test_auth_revocation_between_resume_and_prompt(self):
+        for change in ("invalidate", "generation", "retire", "client", "stop"):
+            with self.subTest(change=change):
+                home = await self.suspend()
+                runtime = self.runtime()
+                dirty = runtime.mark_resume_dirty
+                count = len(self.events("prompt"))
+
+                def changed(session, key):
+                    dirty(session, key)
+                    if change == "invalidate":
+                        runtime.invalidate_auth()
+                    elif change == "generation":
+                        runtime.auth_generation += 1
+                    elif change == "retire":
+                        session.retire_on_release = True
+                    elif change == "client":
+                        session.client.reusable = False
+                    else:
+                        runtime.stopped = True
+
+                with patch.object(runtime, "mark_resume_dirty", changed), self.assertRaises(AgyError) as caught:
+                    await self.turn(runtime, request(self.history))
+                self.assertEqual(caught.exception.code, "CLOSED" if change == "stop" else "AUTH")
+                self.assertEqual(len(self.events("prompt")), count)
+                self.assertFalse(home.exists())
+                await runtime.close()
+
+    async def test_auth_epoch_opt_in_and_failure_isolation(self):
+        service = SimpleNamespace(root=self.root, settings=Settings(), auth_epoch=0,
+                                  cached_models=[], efforts_by_model={}, quota=Mock())
+        with patch("agy_provider.onboarding.active_instances", return_value=[]):
+            Onboarding._auth_changed(service)
+        self.assertFalse((self.root / "auth-epoch-v1.json").exists())
+        self.assertFalse((self.root / ".auth-epoch.lock").exists())
+        runtime = self.runtime()
+        session = await self.turn(runtime)
+        self.assertTrue(session.resume_clean)
+        broken = Mock()
+        broken.invalidate_auth.side_effect = RuntimeError()
+        broken.disable_resume_for_process.side_effect = RuntimeError()
+        legacy = SimpleNamespace(invalidate_model_cache=Mock())
+        instances = [SimpleNamespace(runtime=item) for item in (broken, runtime, legacy)]
+        with (patch("agy_provider.onboarding.active_instances", return_value=instances),
+              patch("agy_provider.onboarding.rotate_epoch", side_effect=PermissionError()) as rotate,
+              patch("agy_provider.onboarding.logger") as logger):
+            Onboarding._auth_changed(service)
+            rotate.assert_called_once_with(self.root)
+            logger.error.assert_called_once()
+            self.assertTrue(logger.warning.called)
+        broken.invalidate_auth.assert_called_once()
+        legacy.invalidate_model_cache.assert_called_once()
+        self.assertEqual(runtime.auth_generation, 1)
+        self.assertTrue(runtime.resume_disabled_due_to_auth_error)
+        self.assertFalse(runtime.resume_enabled or session.resume_clean)
+        self.assertIsNone(session.resume_pending_record)
+        await runtime.close()
+        self.assertIsNone(runtime.resume_store.get(KEY))
+
+    async def test_index_bound_and_disk_transactions_off_event_loop(self):
+        runtime = self.runtime()
+        loop_thread = threading.get_ident()
+        calls = []
+
+        def tracked(name, method):
+            def checked(*args, **kwargs):
+                calls.append((name, threading.get_ident()))
+                return method(*args, **kwargs)
+
+            return checked
+
+        for name in ("allocate_slot", "consume", "delete", "save", "purge_all", "prune_expired"):
+            self.enterContext(patch.object(ResumeStore, name, tracked(name, getattr(ResumeStore, name))))
+        self.enterContext(patch("agy_provider.sessions.current_epoch", tracked("epoch", current_epoch)))
+        await self.turn(runtime)
+        await runtime.close()
+        second = self.runtime()
+        restored = await self.turn(second, request(self.history))
+        self.assertEqual(restored.turn_counter, 2)
+        second.invalidate_auth()
+        await second.close()
+        self.assertTrue(all(thread != loop_thread for _, thread in calls))
+        self.assertEqual({name for name, _ in calls},
+                         {"allocate_slot", "consume", "delete", "save", "purge_all", "prune_expired", "epoch"})
+        store = ResumeStore(self.root / "oversized")
+        store.root.mkdir()
+        with store.index.open("wb") as stream:
+            stream.truncate(16 * 1024 * 1024 + 1)
+        with patch("agy_provider.session_resume.json.loads", side_effect=AssertionError("超限索引进入解析")):
+            self.assertIsNone(store.get(KEY))
+        self.assertEqual(json.loads(store.index.read_bytes())["records"], {})
+
+    async def test_strict_session_capabilities(self):
+        original = AcpClient.request
+        for resume, close, expected in ((False, None, False), (0, "", False), (1, [], False),
+                                        (True, {}, True), ({}, True, True)):
+            async def response(client, method, *args, **kwargs):
+                result = await original(client, method, *args, **kwargs)
+                result["agentCapabilities"]["sessionCapabilities"] = {"resume": resume, "close": close}
+                return result
+
+            client = AcpClient(self.settings)
+            try:
+                with patch.object(AcpClient, "request", response):
+                    await client.start([sys.executable, str(FIXTURE), "echo"], self.root)
+                self.assertIs(client.supports_resume, expected)
+                self.assertIs(client.supports_close, expected)
+            finally:
+                await client.close()
+
+    def test_english_resume_config(self):
+        path = Path(__file__).resolve().parents[1] / ".astrbot-plugin" / "i18n" / "en-US.json"
+        entry = json.loads(path.read_text(encoding="utf-8"))["config"]["experimental_session_resume"]
+        text = (entry["description"] + " " + entry["hint"]).lower()
+        self.assertNotRegex(text, "[一-鿿]")
+        for phrase in ("experimental", "off by default", "24 hours", "credential-free",
+                       "isolated", "automatically invalidates", "cannot detect", "agy login",
+                       "reload", "automatically remove"):
+            self.assertIn(phrase, text)
+
+    async def test_tool_queue_waits_for_done_delivery(self):
+        for delivered in (False, True):
+            runtime = self.runtime()
+            source = chat_events(runtime, request(), KEY, "gemini-test", "high", snapshot(), asyncio.Event())
+            async for event in source:
+                if event.kind == "done":
+                    break
+            session = runtime.sessions[KEY]
+            self.assertTrue(session.busy)
+            self.assertFalse(session.resume_clean)
+            if delivered:
+                with self.assertRaises(StopAsyncIteration):
+                    await anext(source)
+            else:
+                await source.aclose()
+            self.assertEqual(session.resume_clean, delivered)
+            await runtime.close()
+            self.assertEqual(runtime.resume_store.get(KEY) is not None, delivered)
+
+    async def test_native_run_chat_requires_stable_conversation(self):
+        with patch.dict(sys.modules, _load_provider_module(self.root)):
+            sys.modules.pop("agy_provider.provider", None)
+            module = importlib.import_module("agy_provider.provider")
+            self.addCleanup(module.configure, Settings())
+            module.configure(self.settings)
+            provider = module.AgyProvider(
+                {"id": "provider", "model": "gemini-test", "agy_history_id": "a" * 32}, {},
+            )
+            self.addAsyncCleanup(provider.terminate)
+            runtime = provider.runtime
+            run_id = "agy-native-run:本轮"
+            with (patch.object(runtime, "try_resume") as resume,
+                  patch.object(runtime, "checkpoint_resumable") as checkpoint):
+                await provider.text_chat(prompt="合成输入", session_id=run_id)
+                resume.assert_not_called()
+                checkpoint.assert_not_called()
+            transient = runtime.sessions[digest([run_id, None])]
+            self.assertFalse(transient.persistable)
+            self.assertIsNone(transient.slot_lease)
+            await provider.text_chat(prompt="合成输入", session_id=run_id, conversation_id="稳定标识")
+            stable_key = digest([run_id, "稳定标识"])
+            self.assertTrue(runtime.sessions[stable_key].resume_clean)
+            await provider.terminate()
+            self.assertIsNone(runtime.resume_store.get(digest([run_id, None])))
+            self.assertIsNotNone(runtime.resume_store.get(stable_key))

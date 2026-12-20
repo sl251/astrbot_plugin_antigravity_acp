@@ -416,14 +416,27 @@ class Onboarding:
         self.efforts_by_model.clear()
         self.report = {"status": "pending", "stage": "authentication"}
         self.quota.invalidate(cancel_task=True)
+        failed = False
         try:
-            rotate_epoch(self.root)
-        finally:
-            for inst in active_instances():
+            if (self.settings.experimental_session_resume
+                    or (self.root / "auth-epoch-v1.json").exists()):
+                rotate_epoch(self.root)
+        except (OSError, ValueError):
+            failed = True
+            logger.error("AGY 登录代次更新失败，当前实例将停用跨重启恢复。")
+        for inst in active_instances():
+            if failed:
+                try:
+                    inst.runtime.disable_resume_for_process()
+                except Exception:
+                    logger.warning("AGY 实例停用恢复失败，将继续撤销登录状态。")
+            try:
                 if hasattr(inst.runtime, "invalidate_auth"):
                     inst.runtime.invalidate_auth()
                 else:
                     inst.runtime.invalidate_model_cache()
+            except Exception:
+                logger.warning("AGY 实例登录状态撤销失败，将继续处理其他实例。")
 
     def _known_models(self):
         models = self.report.get("models")

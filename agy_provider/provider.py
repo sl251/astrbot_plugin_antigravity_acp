@@ -106,6 +106,7 @@ class AgyProvider(Provider):
 
     async def initialize(self) -> None:
         # 重启后即使没有新请求，也要按期清理旧轨迹。此处不启动 CLI。
+        await self.runtime.initialize_resume()
         if self.runtime.resume_enabled and self.runtime.resume_root.exists():
             self.runtime.ensure_sweeper()
 
@@ -246,6 +247,7 @@ class AgyProvider(Provider):
                 signal,
                 turn_ctx.approver,
                 meter=meter,
+                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,
@@ -263,6 +265,7 @@ class AgyProvider(Provider):
                 turn_ctx.effort,
                 turn_ctx.snapshot,
                 meter=meter,
+                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,

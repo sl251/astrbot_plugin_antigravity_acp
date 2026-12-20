@@ -90,8 +90,8 @@
       "hint": "Controls host MCP and the authorized CLI read/search tools. Tool mode activates when there are host MCP tools or enabled native tools. Native-only mode does not start an extra MCP subprocess. Chat-only sessions have no tool bridge and keep their guardrails. POSIX uses a private Unix socket; Windows uses a per-session authenticated loopback bridge. AstrBot still handles host tool approvals and execution."
     },
     "experimental_session_resume": {
-      "description": "跨重启恢复会话（实验性，默认关闭）",
-      "hint": "仅在独立隔离目录保留无凭据的会话轨迹，最多 24 小时。插件内登录切换自动失效，无法检测宿主或容器外部手动 agy login 换号。关闭并重载即可回退并自动清理残留目录。"
+      "description": "Resume sessions after restart (experimental, off by default)",
+      "hint": "Keeps only credential-free session traces in isolated directories for up to 24 hours. Switching accounts through the plugin automatically invalidates saved sessions. The plugin cannot detect account changes made by running agy login manually outside the plugin. Turn this option off and reload the plugin to restore the default behavior and automatically remove saved traces."
     },
     "session_reuse_mode": {
       "description": "Session reuse mode",

@@ -77,6 +77,8 @@ class TurnExecutionState:
     tail: ToolContinuationTail | None = None
     protected_tail: ToolContinuationTail | None = None
     completed: bool = False
+    done_delivered: bool = False
+    persistable: bool = True
     output_seen: bool = False
     failure_exc: BaseException | None = None
     cancelled: bool = False
@@ -214,7 +216,7 @@ async def prepare_turn_prompt(runtime, session, state: TurnExecutionState, hooks
         return plan
 
     resumed = None
-    if (not state.decision.reuse and session.client is None and not state.temporary
+    if (state.persistable and not state.decision.reuse and session.client is None and not state.temporary
             and not state.continuation and not state.finalizing and not state.late_tool_result
             and runtime.can_try_resume(state.key, tombstone)):
         resumed = await runtime.try_resume(
@@ -408,23 +410,21 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
         state.claimed_half_open.consume()
     state.completed = True
     state.local_meter.finish(status="ok")
-    if not state.local_meter.context["upstream_compaction_detected"]:
-        runtime.checkpoint_resumable(session, state.key, state.provider_id)
     event = Event("done", text=answer, result=result)
     return event
 
 
 def settle_turn_exit(runtime, session, state: TurnExecutionState, hooks: TurnHooks):
     """结束工具授权并结算退出，保留一次迟到回填或安排会话退休。"""
+    if (not state.done_delivered or state.cancelled or state.failure_exc is not None
+            or state.local_meter.context["upstream_compaction_detected"] or not state.persistable):
+        session.clear_checkpoint()
     if state.generation_started:
         state.client.on_auto_builtin = None
         state.local_meter.observe_client(state.client)
         state.local_meter.auto_builtin_possible |= getattr(state.client, "auto_builtin_possible", False)
         if state.broker:
             state.broker.end_turn()
-    # 部分输出或取消的轮次不能成为可复用的历史前缀。
-    if not state.completed or state.local_meter.context["upstream_compaction_detected"]:
-        runtime.discard_persisted(state.key, session=session)
     short_circuited = (
         isinstance(state.failure_exc, AgyError) and state.failure_exc.no_retry
         and state.local_meter.finished and not state.local_meter.request_sent
@@ -530,6 +530,7 @@ async def run_stream_turn(
     snapshot: ToolSnapshot | None = None,
     *,
     hooks: TurnHooks | Callable[[], TurnHooks],
+    persistable: bool = True,
     meter: TurnMeter | None = None,
     provider_id: str = "",
     logical_request_id: str | None = None,
@@ -561,7 +562,7 @@ async def run_stream_turn(
 
     state = TurnExecutionState(
         request=request, key=key, model=model, effort=effort, snapshot=snapshot,
-        local_meter=local_meter, temporary=temporary, provider_id=provider_id,
+        local_meter=local_meter, temporary=temporary, provider_id=provider_id, persistable=persistable,
         logical_request_id=logical_request_id, request_fingerprint=request_fingerprint,
         continuation=continuation, claimed_half_open=claimed_half_open,
         allow_builtins=allow_builtins, host_signal=host_signal,
@@ -569,6 +570,7 @@ async def run_stream_turn(
     )
 
     async with runtime.lease(key or uuid.uuid4().hex, temporary, deadline=queue_deadline) as session:
+        session.persistable = state.persistable
         validate_recovery_gate(runtime, session, state, hooks)
         local_meter.bind_session(session)
         try:
@@ -587,6 +589,13 @@ async def run_stream_turn(
             session.client.prompt_sent = False
             state.generation_started = True
             runtime.mark_resume_dirty(session, state.key)
+            if state.persistable:
+                await runtime.discard_persisted(state.key, session=session)
+            if runtime.stopped:
+                raise AgyError("CLOSED", "插件已停用或重新加载。")
+            if (session.auth_generation != runtime.auth_generation or session.retire_on_release
+                    or not getattr(session.client, "reusable", True)):
+                raise AgyError("AUTH", "登录状态已变化，当前会话已失效，请重试。")
             turn = hooks.tool_events(session.client, state.prompt, session.broker)
             try:
                 async for event in turn:
@@ -609,8 +618,14 @@ async def run_stream_turn(
                     if event.kind == "done":
                         event = finalize_turn_done(runtime, session, state, hooks, event)
                     yield event
+                    if event.kind == "done":
+                        state.done_delivered = True
             finally:
                 await turn.aclose()
+            # 下游已接收终态且事件源正常收尾后，才允许挂起本轮。
+            if (state.persistable and state.completed and state.done_delivered
+                    and not state.local_meter.context["upstream_compaction_detected"]):
+                runtime.checkpoint_resumable(session, state.key, state.provider_id)
         except (asyncio.CancelledError, GeneratorExit) as exc:
             state.cancelled = True
             state.failure_exc = exc

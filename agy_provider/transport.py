@@ -243,8 +243,8 @@ class AcpClient:
             if not isinstance(caps, dict):
                 caps = self.capabilities.get("session_capabilities")
             if isinstance(caps, dict):
-                self.supports_resume = "resume" in caps
-                self.supports_close = "close" in caps
+                self.supports_resume = isinstance(caps.get("resume"), dict) or caps.get("resume") is True
+                self.supports_close = isinstance(caps.get("close"), dict) or caps.get("close") is True
             self.initialized = True
         except BaseException:
             await self.close()
@@ -348,13 +348,17 @@ class AcpClient:
             raise AgyError("PROTOCOL", "AGY 恢复会话回执无效。", stage="session/resume")
         return self._bind_session(session_id, result)
 
-    async def close_session(self, timeout: float = 5.0) -> None:
-        if self.alive and self.session_id and self.supports_close:
-            try:
-                async with asyncio.timeout(timeout):
-                    await self.request("session/close", {"sessionId": self.session_id}, timeout)
-            except (TimeoutError, AgyError, OSError):
-                pass
+    async def close_session(self, timeout: float = 5.0) -> str:
+        if not self.supports_close:
+            return "unsupported"
+        if not self.alive or not self.session_id:
+            return "failed"
+        try:
+            async with asyncio.timeout(timeout):
+                await self.request("session/close", {"sessionId": self.session_id}, timeout)
+        except Exception:
+            return "failed"
+        return "closed"
 
     def _bind_session(self, sid: str, result: dict) -> dict:
         self.session_id = sid
