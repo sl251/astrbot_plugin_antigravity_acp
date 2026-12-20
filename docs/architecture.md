@@ -93,7 +93,7 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 | 层级 | 包含模块 | 依赖约束与状态所有权 |
 | --- | --- | --- |
-| 纯逻辑叶模块 | `tool_schema`、`tool_snapshot`、`session_policy`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage` | 零 `astrbot` 与运行时依赖；负责 Schema 校验、目录快照、历史复用决策、报文规范化、通知分类和诊断汇总。 |
+| 纯逻辑叶模块 | `tool_schema`、`tool_snapshot`、`session_policy`、`session_resume`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage` | 零 `astrbot` 与运行时依赖；负责 Schema 校验、目录快照、历史复用决策、受限持久恢复索引（仅存元数据与哈希，零正文/凭据）、报文规范化、通知分类和诊断汇总。 |
 | 核心运行时层 | `tools`、`transport`、`tool_turn`、`turn_runner`、`sessions` | 不反向依赖宿主适配或 WebUI 模块，`astrbot` 仅限 `logger`；权限与观察账本归 `ToolBroker`，单轮状态与清理归 `turn_runner`，会话池与启动管理归 `sessions`。 |
 | 宿主适配与管理层 | `host_registry`、`host_turn`、`provider`、`host_compat`、`onboarding`、`monitoring`、`session_admin`、`routing`、`main` | 不再对 `provider` 做循环懒导入；宿主输入标准化归 `host_turn`，`LLMResponse` 构造与宿主防重放守卫收敛于 `provider`。 |
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。
@@ -140,6 +140,7 @@ CLI 发现时，版本与帮助各自的 stdout/stderr 读取上限为每流 64 
 - `enable_tools`、`enable_images` 默认关闭。工具模式 `inherit/chat/tools` 受总闸控制；MCP 需实际 ToolSet、宿主会话身份及取消信号，图片需宿主 `image` 模态及 CLI 能力。当前图片遵守 [media.py](../agy_provider/media.py) 的格式/CRC、根目录、SSRF、大小和像素预算。远程图片的每次跳转都重新校验目标，HTTPS 链接不得降级为 HTTP。
 - `agy_thought_level` 调用覆盖优先于实例设置。普通模型的 `default` 继承全局，后缀变体的 `default` 使用变体自带档位。CLI 宣告基础模型后，[models.py](../agy_provider/models.py) 先提交基础模型，再按切换后的 `thought_level` 选项验证档位。仅有旧版模型目录时按原 ID 选择。旧实例保留配置，运行时以请求值核对复用，以 CLI 回执确认协商模型。
 - `agy_customizations_mode=minimal` 在支持该参数的默认 agent（覆盖纯聊天、工具会话与 `probe` 自检）上附加 `--include-default-customizations=false`，不支持时自检与会话均报 `UNSUPPORTED`，真实 A/B 另验。
+- `experimental_session_resume` 默认关闭。开启后，仅在实例具备持久 `instance_identity` 且干净完成回合后，采用两阶段脏/净机制（发 prompt 前标脏并移除索引；仅在正常停机、`idle_expired` 或 `pool_evicted` 且子进程完全退出、`scrub_auth_file()` 删除 `<home>/agy/antigravity-oauth-token` 后原子写入 `<plugin_data_root>/<namespace>/resume/index-v1.json`）。索引只保存脱敏绑定元数据与 `host_expected`/`sent_window` SHA-256 哈希，有效期 24 小时并按 LRU 淘汰；恢复时重建全新 `ToolBroker` 并重新执行 `models.select()`。插件内登录切换会轮换 `auth-epoch-v1.json` 并清空所有槽位，但无法检测宿主/容器外部手动 `agy login` 换号；恢复前校验 `tier_id`、`AGENTS.md` 哈希、CLI 身份、策略指纹及完整历史关系，任一失配即删槽冷重建。
 
 ## 故障定位索引
 
