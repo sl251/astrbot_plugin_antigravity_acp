@@ -180,12 +180,15 @@ git diff --check
 - **Token 缓存与资源基准对照（同环境）**：
   - 跨进程 `session/resume` 第 2 轮（含 1 次工具调用）：`inputTokens=4647`、`cachedReadTokens=21337`、`outputTokens=108`、`totalTokens=26092`（缓存命中率 82.1%）；冷重建回放历史对照第 2 轮：`inputTokens=15154`、`cachedReadTokens=10442`、`outputTokens=179`、`totalTokens=25775`。
   - 零生成资源基准（`initialize` + `session/new`）：单进程 2 会话 `init=312.3ms`、`s1=3134.5ms`、`s2=89.7ms`、`total=3536.5ms`，RSS 1 会话 `251.82 MB` / 2 会话 `260.17 MB`（+8.35 MB）；双独立进程各 1 会话 `init_parallel=624.2ms`、`sessions_parallel=2958.1ms`、`total=3582.2ms`，合计 RSS `510.19 MB`（`257.7 + 252.49 MB`）。
-- **候选代码隔离端到端复验（同容器，提交 `b470577`，未触碰生产插件与数据）**：
+- **候选代码隔离端到端复验（同容器，提交 `081d67f`，未触碰生产插件与数据）**：
   - 懒加载 MCP（`echo_probe` + `ping_probe`）与提前加载直调 MCP 均闭环通过（`tool_calls=2`、`status="ok"`）。
-  - 权限拒绝空 `end_turn` 返回 `TOOL_PERMISSION`、`no_retry=True`、`no_fallback=False`、会话退役。
-  - `Runtime #1` 干净 `close()` 后 `index-v1.json` 存在且 `resume/` 下 `antigravity-oauth-token` 数量为 `0`；`Runtime #2` 成功 `session/resume`（`reused=True`、`history_relation="exact"`、`replay_bytes=0`），调用新 `ToolBroker` 的 `echo_probe` 准确回显口令（`inputTokens=4722`、`cachedReadTokens=22923`、缓存命中率 82.9%）。
-  - 修改历史中间消息后 `Runtime #3` 失效并冷重建（`reused=False`、`primary_reason="runtime_restart"`、`replay_bytes=211`）；关闭 `experimental_session_resume` 后启动自动清空残留 `resume/`。
-- **未验证边界与回滚**：未在原生 Windows/macOS 实测跨重启恢复；未针对 CLI `1.6.1` 做 #41 `read_file` 专项探针；无法在禁读 OAuth 内容前提下检测外部手动 `agy login` 换号；未覆盖真实 AstrBot 宿主生产重启与 QQ 端到端链路。关闭 `experimental_session_resume`（默认关闭）并重载即可回退并自动清理残留目录。
+  - 权限拒绝空 `end_turn` 返回 `TOOL_PERMISSION`、`no_retry=True`、`no_fallback=False`、`session_retired=True`。
+  - `Runtime #1` 干净 `close()` 后 `index-v1.json` 存在且 `resume/` 下 `antigravity-oauth-token` 数量为 `0`；`Runtime #2` 成功 `session/resume`（`reused=True`、`history_relation="exact"`、`replay_bytes=0`），调用新 `ToolBroker` 的 `echo_probe` 准确回显口令（`inputTokens=4718`、`cachedReadTokens=22868`、缓存命中率 82.9%）。
+  - 修改历史中间消息后 `Runtime #3` 失效并冷重建（`reused=False`、`primary_reason="runtime_restart"`、`replay_bytes=211`）；关闭 `experimental_session_resume` 并调用 `initialize_resume()` 后自动清空残留 `resume/`（`P1_disabled_purged=True`、`NO_LEFTOVER_TMP`）。
+  - 较早候选提交 `b470577` 与 `9163a95` 亦完成同流程实机核验，`081d67f` 为包含全部并发/安全加固后的最终复验结果。
+- **Linux 容器 POSIX 专项单测（同容器，提交 `081d67f`）**：
+  - 在隔离目录运行 `tests.test_session_resume`、`tests.test_agy_161_protocol`、`tests.test_onboarding`、`tests.test_architecture_boundaries`、`tests.test_state_ownership`、`tests.test_turn_boundaries` 共 **121 项全通过、0 失败、0 错误、0 跳过**，实跑覆盖 Windows 上跳过的 POSIX 权限位、符号链接、硬链接、FIFO 与 `dir_fd` 安全检查。
+- **未验证边界与回滚**：未在原生 Windows/macOS 实测跨重启恢复；未针对 CLI `1.6.1` 做 #41 `read_file` 专项探针；无法在禁读 OAuth 内容前提下检测外部手动 `agy login` 换号；跨平台 `auth.py` 建链与子进程 `cwd` 启动阶段的 OS 级路径 TOCTOU 属平台固有边界，依赖插件数据目录保持私有权限；未覆盖真实 AstrBot 宿主生产重启与 QQ 端到端链路。关闭 `experimental_session_resume`（默认关闭）并重载即可回退并自动清理残留目录。
 
 ## 交付报告
 
