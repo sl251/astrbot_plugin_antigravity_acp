@@ -158,6 +158,59 @@ class PathTests(unittest.TestCase):
             mock_rmtree.assert_not_called()
             self.assertTrue((outside / "secret.txt").is_file())
 
+            # 4. 根目录本身为重解析点时直接跳过；预算耗尽遇到命名空间目录时仍应处理已扫描的顶层临时目录。
+            root_reparse = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_file_attributes=reparse_flag)
+            with (
+                patch("agy_provider.paths.os.lstat", return_value=root_reparse),
+                patch("agy_provider.paths.stat.FILE_ATTRIBUTE_REPARSE_POINT", reparse_flag, create=True),
+                patch("agy_provider.paths.os.scandir") as mock_scandir,
+            ):
+                self.assertEqual(cleanup_stale_dirs(root, min_age_seconds=0.0, now=past + 7200.0), 0)
+            mock_scandir.assert_not_called()
+
+            mixed_root = Path(tmp) / "mixed"
+            mixed_root.mkdir()
+            ns_first = mixed_root / ("d" * 16)
+            (ns_first / "runtime-old").mkdir(parents=True)
+            top_pre = mixed_root / "preflight-after-ns"
+            top_pre.mkdir()
+            os.utime(ns_first / "runtime-old", (past, past))
+            os.utime(top_pre, (past, past))
+            ns_entry = SimpleNamespace(
+                name="d" * 16,
+                path=str(ns_first),
+                is_symlink=lambda: False,
+                is_dir=lambda follow_symlinks=False: True,
+                stat=lambda follow_symlinks=False: os.lstat(ns_first),
+            )
+            pre_entry = SimpleNamespace(
+                name="preflight-after-ns",
+                path=str(top_pre),
+                is_symlink=lambda: False,
+                is_dir=lambda follow_symlinks=False: True,
+                stat=lambda follow_symlinks=False: os.lstat(top_pre),
+            )
+            real_scandir = os.scandir
+            expected_root = windows_long_path(mixed_root)
+            mixed_calls = []
+
+            def mixed_scandir(target="."):
+                if isinstance(target, int):
+                    return real_scandir(target)
+                target_path = os.fspath(target)
+                mixed_calls.append(target_path)
+                if target_path == os.fspath(expected_root):
+                    return nullcontext([ns_entry, pre_entry])
+                return real_scandir(target)
+
+            with patch("agy_provider.paths.os.scandir", side_effect=mixed_scandir):
+                # 仅允许扫描 2 条顶层记录：命名空间子目录不再展开，但已计入预算的顶层 preflight-* 仍须清理。
+                removed_mixed = cleanup_stale_dirs(mixed_root, min_age_seconds=3600.0, now=past + 7200.0, max_entries=2)
+            self.assertEqual(removed_mixed, 1)
+            self.assertFalse(top_pre.exists())
+            self.assertTrue((ns_first / "runtime-old").exists())
+            self.assertNotIn(str(ns_first), mixed_calls)
+
 
 @unittest.skipUnless(os.name == "nt", "Requires Windows filesystem semantics")
 class WindowsPathTests(unittest.IsolatedAsyncioTestCase):

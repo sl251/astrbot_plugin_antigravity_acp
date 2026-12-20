@@ -123,7 +123,7 @@ def cleanup_stale_dirs(
                         removed += 1
             elif _NAMESPACE_RE.fullmatch(name):
                 if scanned >= budget:
-                    break
+                    continue
                 try:
                     with os.scandir(entry.path) as sub_iter:
                         sub_entries = []

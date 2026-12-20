@@ -482,6 +482,10 @@ class Runtime:
                 ),
                 session.home / "workspace",
             )
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            if session.retire_on_release:
+                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
             if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
                 raise cli_changed()
             servers = []
