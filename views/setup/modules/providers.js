@@ -2,7 +2,7 @@ import {getLanguage, t} from "./i18n.js";
 import {formatPanelError} from "./api.js";
 import {EXPLICIT_EFFORTS, VALID_EFFORTS, effortLabels, formatEffortBadge, globalEffortText, monitorCount, toolsModeLabels} from "./formatters.js";
 
-export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, store, api, action, showError, recover, copyText}) {
+export function mountProviders({document, Option, dom: {$, badge, dialogs, el, syncSelects}, store, api, action, showError, recover, copyText}) {
   let editingProviderId = null, editingOrigin = null, formModalOpen = false, impactContext = null, impactSeq = 0;
   let cachedModels = [], cachedEffortsByModel = {}, modelSignature = "", effortSignature = "", providerSignature = "";
 
@@ -36,6 +36,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     }
     const target = validEfforts.includes(previous) ? previous : validEfforts[0];
     if ($("effort").value !== target) $("effort").value = target;
+    syncSelects?.("effort");
   }
 
   function syncFormValidation() {
@@ -59,6 +60,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
     const allowedModel = cachedModels.some(model => model.id === m) || editingRow?.model === m;
     const allowSubmit = !busy && Boolean(m) && allowedModel && !dup && (editingProviderId ? Boolean(editingRow) : passed);
     $("apply").disabled = !allowSubmit;
+    syncSelects?.("model", "effort", "tools-mode");
   }
 
   function openAddModal(trigger = $("open-add-model")) {
@@ -177,6 +179,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       migSelect.replaceChildren();
       migWrap.hidden = true;
     }
+    syncSelects?.("impact-mig-select");
     const btn = $("impact-confirm");
     btn.className = `btn ${op === "delete" ? "btn-danger-soft" : "btn-warn-soft"}`;
     btn.textContent = op === "delete" ? t("确认删除") : t("确认停用");
@@ -224,6 +227,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el}, 
       modelSignature = signature;
     }
     if (retained) $("model").value = retained.model || "";
+    syncSelects?.("model");
   }
 
   function renderProviders(data, busy, {cliChanged = false} = {}) {

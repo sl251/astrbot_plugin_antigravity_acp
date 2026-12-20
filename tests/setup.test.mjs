@@ -23,7 +23,7 @@ class Element {
   constructor(tag = "div") {
     this.tag = tag; this.value = ""; this.dataset = {}; this.children = [];
     this.hidden = false; this.disabled = false; this.checked = false; this.textContent = "";
-    this.open = false; this.className = ""; this.attributes = {};
+    this.open = false; this.className = ""; this.attributes = {}; this.style = {};
     this.listeners = new Map();
     this.tabIndex = ["button", "input", "select", "textarea"].includes(tag) ? 0 : -1;
     this._classes = new Set();
@@ -111,14 +111,39 @@ async function boot(initial = base(), hooks = {}) {
   const elements = new Map([...html.matchAll(/<([\w-]+)([^>]*)\bid="([^"]+)"([^>]*)>/g)]
     .map(([, tag, pre, id, post]) => {
       const el = new Element(tag);
-      if (/\bhidden\b/.test(`${pre} ${post}`)) el.hidden = true;
+      el.id = id;
+      const attrs = `${pre} ${post}`;
+      if (/\bhidden\b/.test(attrs)) el.hidden = true;
+      const ariaLabel = attrs.match(/\baria-label="([^"]*)"/)?.[1];
+      if (ariaLabel !== undefined) el.setAttribute("aria-label", ariaLabel);
+      const ariaDescribedBy = attrs.match(/\baria-describedby="([^"]*)"/)?.[1];
+      if (ariaDescribedBy !== undefined) el.setAttribute("aria-describedby", ariaDescribedBy);
+      const cls = attrs.match(/\bclass="([^"]*)"/)?.[1];
+      if (cls !== undefined) el.setAttribute("class", cls);
       return [id, el];
     }));
+  for (const [, selectId, inner] of html.matchAll(/<select\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+    const selectEl = elements.get(selectId);
+    if (!selectEl) continue;
+    const opts = [...inner.matchAll(/<option\b([^>]*)>([\s\S]*?)<\/option>/g)].map(([, optAttrs, text]) => {
+      const opt = new Element("option");
+      opt.value = optAttrs.match(/\bvalue="([^"]*)"/)?.[1] ?? "";
+      opt.textContent = text.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code))).trim();
+      opt.text = opt.textContent;
+      return opt;
+    });
+    if (opts.length) selectEl.replaceChildren(...opts);
+  }
   const page = new Element();
   const host = new Element();
   const handlers = {
     visibilitychange: event => page.dispatch("visibilitychange", event),
     keydown: event => page.dispatch("keydown", event),
+    pointerdown: event => page.dispatch("pointerdown", event),
+    focusin: event => page.dispatch("focusin", event),
+    scroll: event => page.dispatch("scroll", event),
+    resize: event => host.dispatch("resize", event),
+    blur: event => host.dispatch("blur", event),
     pagehide: event => host.dispatch("pagehide", event),
     pageshow: event => host.dispatch("pageshow", event),
   };
@@ -140,6 +165,7 @@ async function boot(initial = base(), hooks = {}) {
   const env = {
     window: {
       AstrBotPluginView: Object.hasOwn(hooks, "bridge") ? hooks.bridge : bridge, open: hooks.open, localStorage: hooks.localStorage,
+      innerWidth: hooks.innerWidth ?? 1024, innerHeight: hooks.innerHeight ?? 768,
       addEventListener: host.addEventListener.bind(host), removeEventListener: host.removeEventListener.bind(host),
     },
     document: {body: new Element("body"), execCommand: () => false, documentElement: new Element("html"), getElementById: id => {
@@ -156,7 +182,7 @@ async function boot(initial = base(), hooks = {}) {
   };
   for (const el of elements.values()) el.ownerDocument = env.document;
   const api = await mountSetupPage(env);
-  return {api, bridge, requests, getRequests, handlers, doc: env.document, page, host, get: id => elements.get(id)};
+  return {api, bridge, requests, getRequests, handlers, doc: env.document, win: env.window, page, host, get: id => elements.get(id)};
 }
 
 test("theme toggle switches light and dark theme on documentElement", async () => {
@@ -2744,7 +2770,7 @@ test("目录外原模型和思考档位保留，编辑仅提交显式修改并�
   ui.get("tab-btn-models").onclick();
   const button = collectNodes(ui.get("configured")).find(node => node.textContent === "编辑");
   button.click();
-  assert.equal(ui.doc.activeElement, ui.get("model"));
+  assert.equal(ui.doc.activeElement, ui.api.selects.getTrigger("model"));
   assert.ok(ui.doc.body.classList.contains("has-modal"));
   assert.equal(ui.get("model").value, "gemini-outside");
   assert.match(ui.get("model").children.find(o => o.value === "gemini-outside").text, /当前配置.*未在缓存/);
@@ -4423,4 +4449,237 @@ test("会话列表区分 host_append 与 exact 复用文案（中英文）", asy
     assert.ok(texts.some(text => text.includes(exactLabel)), `${language}: expected ${exactLabel} in ${JSON.stringify(texts)}`);
     ui.api.dispose();
   }
+});
+
+test("自绘下拉控件覆盖全部 8 个原生 select，保留数据源同步与无障碍属性", async () => {
+  const status = {
+    ...base(),
+    providers: [provider("acp-1", "gemini-test"), provider("acp-2", "gemini-pro")],
+    report: {
+      status: "passed", stage: "complete", cli_version: "1.6.1", selected_model: "gemini-test",
+      models: [
+        {id: "gemini-test", name: "Gemini Test"},
+        {id: "gemini-pro", name: "Gemini Pro"},
+      ],
+      efforts: ["low", "medium", "high"],
+    },
+  };
+  const ui = await boot(status);
+  const ids = [
+    "language-select", "turn-history-instance", "daily-model-filter", "tool-preview-instance",
+    "model", "effort", "tools-mode", "impact-mig-select",
+  ];
+  for (const id of ids) {
+    const select = ui.get(id);
+    const trigger = ui.api.selects.getTrigger(id);
+    const listbox = ui.api.selects.getListbox(id);
+    assert.ok(select.classList.contains("custom-select-native"), id);
+    assert.equal(select.tabIndex, -1, id);
+    assert.ok(trigger, id);
+    assert.equal(trigger.type, "button", id);
+    assert.equal(trigger.getAttribute("role"), "combobox", id);
+    assert.equal(trigger.getAttribute("aria-haspopup"), "listbox", id);
+    assert.equal(trigger.getAttribute("aria-expanded"), "false", id);
+    assert.equal(trigger.getAttribute("aria-controls"), null, id);
+    assert.ok(listbox, id);
+    assert.equal(listbox.parentElement ?? null, null, id);
+    assert.equal(listbox.getAttribute("role"), "listbox", id);
+    assert.equal(listbox.hidden, true, id);
+  }
+  // 展开时挂载至 body 并声明 aria-controls，关闭时移除以免残留浮层节点
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  modelTrigger.click();
+  assert.equal(modelListbox.parentElement, ui.doc.body);
+  assert.equal(modelTrigger.getAttribute("aria-controls"), "model-listbox");
+  modelTrigger.click();
+  assert.equal(modelListbox.parentElement, null);
+  assert.equal(modelTrigger.getAttribute("aria-controls"), null);
+  assert.equal(ui.api.selects.getTrigger("tool-preview-instance").getAttribute("aria-describedby"), "tool-preview-mode tool-preview-hint");
+  assert.match(ui.api.selects.getTrigger("language-select").className, /custom-select-trigger-ghost/);
+  assert.equal(ui.api.selects.getTrigger("language-select").children.find(n => n.id === "language-select-value").textContent, "中文");
+  assert.equal(ui.api.selects.getTrigger("model").children.find(n => n.id === "model-value").textContent, "Gemini Test");
+  ui.api.dispose();
+});
+
+test("自绘下拉控件支持键盘导航、首字母筛选、鼠标选择与弹窗内 Escape 分层关闭", async () => {
+  const models = Array.from({length: 21}, (_, idx) => ({
+    id: idx === 0 ? "gemini-hydrogen" : idx === 12 ? "gemini-flash" : `gemini-model-${String(idx).padStart(2, "0")}`,
+    name: idx === 0 ? "Gemini Hydrogen" : idx === 12 ? "Flash Lite" : `Model ${String(idx).padStart(2, "0")}`,
+  }));
+  const status = {
+    ...base(),
+    efforts_by_model: {"gemini-hydrogen": ["low", "high"], "gemini-flash": ["low", "medium"]},
+    report: {
+      status: "passed", stage: "complete", cli_version: "1.6.1", selected_model: "gemini-hydrogen",
+      models, efforts: ["low", "high"],
+    },
+  };
+  const ui = await boot(status);
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  assert.equal(ui.doc.activeElement, modelTrigger);
+  assert.equal(ui.get("modal-form").hidden, false);
+
+  // ArrowDown 打开弹层并定位到当前选中项（index=1，因 index=0 是「请选择模型」占位项）
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  assert.equal(modelListbox.hidden, false);
+  assert.equal(modelTrigger.getAttribute("aria-expanded"), "true");
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-1");
+
+  // 第一次 Escape 仅关闭下拉弹层，不关闭编辑弹窗，且焦点保持在触发器上
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(modelListbox.hidden, true);
+  assert.equal(ui.get("modal-form").hidden, false);
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  // 第二次 Escape 才关闭弹窗
+  ui.handlers.keydown({key: "Escape"});
+  assert.equal(ui.get("modal-form").hidden, true);
+
+  // 重新打开弹窗并测试键盘首字母筛选 + Enter 提交，联动更新思考强度下拉
+  ui.get("open-add-model").click();
+  modelTrigger.dispatch("keydown", {key: "Enter"});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  modelTrigger.dispatch("keydown", {key: "f"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-13");
+  modelTrigger.dispatch("keydown", {key: "Enter"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(ui.get("model").value, "gemini-flash");
+  assert.equal(modelTrigger.children.find(n => n.id === "model-value").textContent, "Flash Lite");
+  assert.deepEqual(ui.get("effort").children.map(o => o.value), ["default", "low", "medium"]);
+
+  // 鼠标点击实例模式选项可提交并更新触发器显示
+  const modeTrigger = ui.api.selects.getTrigger("tools-mode");
+  const modeListbox = ui.api.selects.getListbox("tools-mode");
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  const toolsOpt = modeListbox.children.find(node => node.dataset.value === "tools");
+  assert.ok(toolsOpt);
+  toolsOpt.click();
+  assert.equal(ui.get("tools-mode").value, "tools");
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+  assert.equal(modeTrigger.children.find(n => n.id === "tools-mode-value").textContent, "工具模式");
+
+  // 关闭状态下按首字母可直接切换思考强度
+  const effortTrigger = ui.api.selects.getTrigger("effort");
+  effortTrigger.dispatch("keydown", {key: "中"});
+  assert.equal(ui.get("effort").value, "medium");
+  assert.equal(effortTrigger.children.find(n => n.id === "effort-value").textContent, "中");
+
+  // 点击外部或 iframe 失焦（点到宿主 WebUI）均自动收起弹层
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  ui.handlers.pointerdown({target: ui.doc.body});
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+
+  modeTrigger.click();
+  assert.equal(ui.api.selects.isOpen("tools-mode"), true);
+  ui.handlers.blur({});
+  assert.equal(ui.api.selects.isOpen("tools-mode"), false);
+
+  ui.api.dispose();
+});
+
+test("自绘下拉弹层遵循 iframe 视口坐标：长列表默认向下滚动、底部不足上翻、右缘收敛且滚出自动收起", async () => {
+  const models = Array.from({length: 21}, (_, idx) => ({id: `m-${idx}`, name: `Gemini Model ${idx}`}));
+  const status = {...base(), report: {...base().report, selected_model: "m-0", models}};
+  const ui = await boot(status, {innerWidth: 893, innerHeight: 780});
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  // 模拟 issue #124 实测坐标：iframe 893x780，#model 位于 (238, 371, 418x38)
+  let rect = {left: 238, top: 371, right: 656, bottom: 409, width: 418, height: 38};
+  modelTrigger.getBoundingClientRect = () => rect;
+  modelListbox.getBoundingClientRect = () => ({width: 418, height: 280});
+
+  modelTrigger.click();
+  assert.equal(modelListbox.dataset.placement, "bottom");
+  assert.equal(modelListbox.style.top, "415px");
+  assert.equal(modelListbox.style.bottom, "auto");
+  assert.equal(modelListbox.style.left, "238px");
+  assert.equal(modelListbox.style.minWidth, "418px");
+  assert.equal(modelListbox.style.maxHeight, "280px");
+
+  // 弹层自身滚动不关闭也不破坏定位
+  ui.handlers.scroll({target: modelListbox});
+  assert.equal(ui.api.selects.isOpen("model"), true);
+
+  // 底部空间不足时自动翻到控件上方，且不遮挡原控件
+  rect = {left: 238, top: 700, right: 656, bottom: 738, width: 418, height: 38};
+  ui.handlers.scroll({target: ui.doc});
+  assert.equal(modelListbox.dataset.placement, "top");
+  assert.equal(modelListbox.style.top, "auto");
+  assert.equal(modelListbox.style.bottom, "86px");
+
+  // 触发器滚出视口后立即收起，避免悬空
+  rect = {left: 238, top: -60, right: 656, bottom: -22, width: 418, height: 38};
+  ui.handlers.scroll({target: ui.doc});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+
+  // 右上角语言选择器靠近右缘时自动向左收敛，避免撑出 iframe 横向滚动条
+  const langTrigger = ui.api.selects.getTrigger("language-select");
+  const langListbox = ui.api.selects.getListbox("language-select");
+  langTrigger.getBoundingClientRect = () => ({left: 820, top: 24, right: 880, bottom: 54, width: 60, height: 30});
+  langListbox.getBoundingClientRect = () => ({width: 128, height: 76});
+  langTrigger.click();
+  assert.equal(langListbox.dataset.placement, "bottom");
+  assert.ok(parseInt(langListbox.style.left, 10) + 128 <= 893 - 8);
+
+  // 点击切换语言后立即关闭自身并刷新语言触发器文本
+  const enOption = langListbox.children.find(node => node.dataset.value === "en-US");
+  assert.ok(enOption);
+  enOption.click();
+  assert.equal(ui.get("language-select").value, "en-US");
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+  assert.equal(langTrigger.children.find(n => n.id === "language-select-value").textContent, "English");
+  ui.api.dispose();
+});
+
+test("自绘下拉控件在切页、隐藏、bfcache 与卸载时完整清理，且样式契约高于弹窗遮罩", async () => {
+  const ui = await boot(base());
+  const langTrigger = ui.api.selects.getTrigger("language-select");
+  langTrigger.click();
+  assert.equal(ui.api.selects.isOpen("language-select"), true);
+  ui.api.switchTab("models");
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  langTrigger.click();
+  ui.doc.hidden = true;
+  ui.handlers.visibilitychange({});
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  ui.doc.hidden = false;
+  langTrigger.click();
+  ui.handlers.pagehide({persisted: true});
+  assert.equal(ui.api.selects.isOpen("language-select"), false);
+
+  ui.handlers.pageshow({persisted: true});
+  const listenerCountBefore = ui.page.listenerCount("pointerdown");
+  assert.equal(listenerCountBefore, 1);
+  ui.handlers.pagehide({persisted: false});
+  assert.equal(ui.page.listenerCount("pointerdown"), 0);
+  assert.equal(ui.page.listenerCount("focusin"), 0);
+  assert.equal(ui.page.listenerCount("scroll"), 0);
+  assert.equal(ui.host.listenerCount("resize"), 0);
+  assert.equal(ui.host.listenerCount("blur"), 0);
+  assert.equal(ui.get("model").classList.contains("custom-select-native"), false);
+  assert.equal(ui.get("model").tabIndex, 0);
+
+  // 校验自绘弹层样式层级高于弹窗遮罩（z-index: 50）且具备内部滚动与防滚链
+  const listboxDecls = declarationsFor(".custom-select-listbox");
+  assert.match(listboxDecls, /\bposition:\s*fixed\b/);
+  const listboxZ = Number(listboxDecls.match(/\bz-index:\s*(\d+)\b/)?.[1]);
+  const modalZ = Number(declarationsFor(".modal-backdrop").match(/\bz-index:\s*(\d+)\b/)?.[1]);
+  assert.ok(listboxZ > modalZ, `listbox z-index ${listboxZ} should exceed modal z-index ${modalZ}`);
+  assert.match(listboxDecls, /\boverflow-y:\s*auto\b/);
+  assert.match(listboxDecls, /\boverscroll-behavior:\s*contain\b/);
+  assert.match(declarationsFor(".custom-select-native"), /\bdisplay:\s*none\s*!important\b/);
 });
