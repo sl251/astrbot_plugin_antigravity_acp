@@ -33,8 +33,7 @@ class AgyError(RuntimeError):
         self.no_fallback = bool(no_fallback)
         self.permission_detail = permission_detail
         self.rpc_stage = stage if stage in {
-            "initialize", "session/new", "session/resume", "session/close",
-            "session/set_config_option", "session/prompt", "rpc"
+            "initialize", "session/new", "session/set_config_option", "session/prompt", "rpc"
         } else "idle"
         super().__init__(f"AGY [{code}] {message}")
 
@@ -110,8 +109,6 @@ def classified_error(
         in {
             "initialize",
             "session/new",
-            "session/resume",
-            "session/close",
             "session/set_config_option",
             "session/prompt",
             "rpc",

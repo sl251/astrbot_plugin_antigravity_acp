@@ -40,6 +40,7 @@ from agy_provider.sessions import (
 )
 from agy_provider.tool_turn import ToolTurn
 from agy_provider.tools import PendingCall, ToolSnapshot
+from agy_provider.transport import AcpClient
 
 FIXTURE = Path(__file__).with_name("fake_cli.py")
 
@@ -400,6 +401,124 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(shutdown, 2)
         close_client.assert_awaited_once()
         self.assertEqual(runtime.pool_stats()["active_sessions"], 0)
+
+    def use_echo_cli(self):
+        self.enterContext(patch.dict(os.environ, {"AGY_TEST_LOG": str(self.log_path)}))
+        self.enterContext(patch(
+            "agy_provider.sessions.discover", return_value=LaunchInfo("fake", "1.6.1", False),
+        ))
+        self.enterContext(patch(
+            "agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "echo"],
+        ))
+
+    async def test_retired_resume_option_cannot_reopen_or_modify_old_profiles(self):
+        self.use_echo_cli()
+        root = self.root / "instance"
+        legacy = root / "resume"
+        slot = legacy / ("slot-" + "a" * 32)
+        slot.mkdir(parents=True)
+        index = legacy / "index-v1.json"
+        index.write_bytes(b"stale")
+        settings = Settings.from_dict({"auth_bridge": False, "experimental_session_resume": True})
+        first = Runtime(settings, root)
+        second = Runtime(settings, root)
+        self.addAsyncCleanup(first.close)
+        self.addAsyncCleanup(second.close)
+        await self._run_turn(first, normalize([], "first", None, [], 1024))
+        old = first.sessions["sess-1"].home
+        history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply:1"}]
+        await self._run_turn(second, normalize(history, "next", None, [], 1024))
+        new = second.sessions["sess-1"].home
+        self.assertNotEqual(new, old)
+        self.assertTrue(new.is_relative_to(second.root))
+        await first.close()
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        await second.close()
+        self.assertFalse(new.exists())
+        self.assertEqual(index.read_bytes(), b"stale")
+        self.assertTrue(slot.is_dir())
+        events = _read_cli_log(self.log_path)
+        self.assertEqual(sum(e["event"] == "new" for e in events), 2)
+        prompts = [e for e in events if e["event"] == "prompt"]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("first", "".join(prompts[1]["texts"]))
+
+    async def test_login_and_shutdown_block_queued_prompt_at_write_lock(self):
+        self.use_echo_cli()
+        write = AcpClient._write
+        for shutdown in (False, True):
+            runtime = Runtime(Settings(auth_bridge=False), self.root)
+            self.addAsyncCleanup(runtime.close)
+            waiting = asyncio.Event()
+
+            async def blocked(client, obj, **kwargs):
+                if obj.get("method") == "session/prompt":
+                    await client.write_lock.acquire()
+                    waiting.set()
+                await write(client, obj, **kwargs)
+
+            with patch.object(AcpClient, "_write", blocked):
+                task = asyncio.create_task(self._run_turn(runtime, normalize([], "one", None, [], 1024)))
+                await asyncio.wait_for(waiting.wait(), 5)
+                client = runtime.sessions["sess-1"].client
+                try:
+                    if shutdown:
+                        runtime.stopped = True
+                    else:
+                        runtime.invalidate_auth()
+                finally:
+                    client.write_lock.release()
+                with self.assertRaises(AgyError) as caught:
+                    await task
+                self.assertEqual(caught.exception.code, "CLOSED" if shutdown else "AUTH")
+                self.assertFalse(client.prompt_sent)
+                self.assertIsNone(client.pre_prompt_guard)
+                self.assertFalse(runtime.sessions)
+            await runtime.close()
+        self.assertFalse(any(e["event"] == "prompt" for e in _read_cli_log(self.log_path)))
+
+    async def test_handshake_close_failure_does_not_replace_original_error(self):
+        self.use_echo_cli()
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.addAsyncCleanup(runtime.close)
+        error = AgyError("POLICY", "blocked", no_retry=True, no_fallback=True)
+        close = AcpClient.close
+        attempts = 0
+
+        async def fail_once(client):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError()
+            await close(client)
+
+        with (patch.object(AcpClient, "request", side_effect=error),
+              patch.object(AcpClient, "close", fail_once),
+              self.assertRaises(AgyError) as caught):
+            await self._run_turn(runtime, normalize([], "one", None, [], 1024))
+        self.assertIs(caught.exception, error)
+        self.assertTrue(error.no_retry and error.no_fallback)
+        self.assertEqual(attempts, 2)
+        self.assertFalse(runtime.sessions or runtime.retiring)
+
+    async def test_cleanup_failures_preserve_error_and_retry_retirement(self):
+        self.use_echo_cli()
+        runtime = Runtime(Settings(auth_bridge=False), self.root)
+        self.addAsyncCleanup(runtime.close)
+        error = AgyError("REGION", "blocked", no_retry=True, no_fallback=True)
+        with (patch.object(AcpClient, "new_session", side_effect=error),
+              patch("agy_provider.sessions.remove_tree_robust", side_effect=PermissionError()) as cleanup,
+              self.assertRaises(AgyError) as caught):
+            await self._run_turn(runtime, normalize([], "one", None, [], 1024))
+        self.assertIs(caught.exception, error)
+        self.assertTrue(error.no_retry and error.no_fallback)
+        self.assertGreaterEqual(cleanup.call_count, 2)
+        self.assertEqual(runtime.active_leases, 0)
+        home = runtime.retiring["sess-1"][0].home
+        self.assertTrue(home.exists())
+        await runtime.close()
+        self.assertFalse(home.exists())
 
     async def test_two_rounds_matching_prefix_open_only_once(self):
         settings = Settings(auth_bridge=False, session_reuse_mode="strict")

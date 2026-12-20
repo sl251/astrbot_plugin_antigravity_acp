@@ -10,7 +10,7 @@ from agy_provider.process import spawn
 
 _ROOT = Path(__file__).resolve().parent
 _FIXTURES = {_ROOT / "fake_cli.py", _ROOT / "fake_tool_cli.py"}
-_CONTROLS = ("AGY_TEST_LOG", "AGY_SCENARIO_FILE", "AGY_TEST_TOOL_IMAGE", "FAKE_CLI_RESUME_MODE",
+_CONTROLS = ("AGY_TEST_LOG", "AGY_SCENARIO_FILE", "AGY_TEST_TOOL_IMAGE",
              "AGY_TEST_TOOL_ROUNDS", "AGY_TEST_REPEAT_REMOVED_TOOL")
 
 

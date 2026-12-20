@@ -84,12 +84,11 @@ class AgyProvider(Provider):
             )
         )
         namespace = digest(self.provider_id)[:16]
-        data_root = plugin_data_root(Path(get_astrbot_plugin_data_path()))
-        hist_tag = instance_tag(provider_config.get("id"), provider_config.get(HISTORY_ID))
-        self.runtime = Runtime(
-            self.settings, data_root / namespace, instance_identity=hist_tag, data_root=data_root,
+        root = plugin_data_root(Path(get_astrbot_plugin_data_path())) / namespace
+        self.runtime = Runtime(self.settings, root)
+        self.runtime.telemetry.restore_history(
+            instance_tag(provider_config.get("id"), provider_config.get(HISTORY_ID))
         )
-        self.runtime.telemetry.restore_history(hist_tag)
         self.image_fingerprints = ImageFingerprints()
         self.warned_tools = False
         host_registry.register_instance(self)
@@ -105,10 +104,8 @@ class AgyProvider(Provider):
             raise AgyError("CONFIG", "AGY 使用官方 CLI 登录态，不接受 API Key。")
 
     async def initialize(self) -> None:
-        # 重启后即使没有新请求，也要按期清理旧轨迹。此处不启动 CLI。
-        await self.runtime.initialize_resume()
-        if self.runtime.resume_enabled and self.runtime.resume_root.exists():
-            self.runtime.ensure_sweeper()
+        # Lazy launch: a missing CLI must not prevent AstrBot from starting.
+        pass
 
     async def get_models(self) -> list[str]:
         return await self.runtime.get_models()
@@ -247,7 +244,6 @@ class AgyProvider(Provider):
                 signal,
                 turn_ctx.approver,
                 meter=meter,
-                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,
@@ -265,7 +261,6 @@ class AgyProvider(Provider):
                 turn_ctx.effort,
                 turn_ctx.snapshot,
                 meter=meter,
-                persistable=turn_ctx.persistable,
                 provider_id=self.provider_id,
                 logical_request_id=turn_ctx.logical_request_id,
                 request_fingerprint=turn_ctx.request_fingerprint,

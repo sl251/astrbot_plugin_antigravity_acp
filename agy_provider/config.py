@@ -35,7 +35,6 @@ class Settings:
     builtin_search_web: str = "deny"
     enable_images: bool = False
     session_reuse_mode: str = "strict"
-    experimental_session_resume: bool = False
     cost_log_enabled: bool = False
     context_compaction_min_peak: int = 64000
     context_compaction_drop_percent: int = 50
@@ -93,7 +92,6 @@ class Settings:
             "enable_tools",
             "enable_images",
             "auth_bridge",
-            "experimental_session_resume",
             "setup_auto_check",
             "cost_log_enabled",
         ):

@@ -970,6 +970,24 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad["status_code"], 400)
 
+    async def test_login_invalidates_idle_session_despite_broken_legacy_instance(self):
+        from agy_provider.sessions import Runtime, Session
+        from agy_provider.transport import AcpClient
+
+        runtime = Runtime(Settings(auth_bridge=False), Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.addAsyncCleanup(runtime.close)
+        client = AcpClient(runtime.settings)
+        runtime.sessions["idle"] = Session(client=client)
+        runtime.model_cache = ["old"]
+        instances = [types.SimpleNamespace(runtime=value) for value in (object(), runtime)]
+        with patch.object(onboarding_module, "active_instances", return_value=instances):
+            self.service._auth_changed()
+        self.assertFalse(runtime.model_cache)
+        self.assertNotIn("idle", runtime.sessions)
+        self.assertEqual(client.failed.code, "AUTH")
+        await runtime.retiring["idle"][1]
+        self.assertTrue(client.closed)
+
     async def test_auth_epoch_discards_catalog_and_unchanged_edit_probes(self):
         await self.apply()
         pid = self.service.result["provider_id"]

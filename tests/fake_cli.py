@@ -19,7 +19,6 @@ model = variant_models[0] if scenario == "variant-catalog" else "gemini-test"
 effort = "low"
 prompt_seq = 0
 _test_log = os.environ.get("AGY_TEST_LOG")
-resume_mode = os.environ.get("FAKE_CLI_RESUME_MODE")
 
 
 def record(event, **fields):
@@ -120,27 +119,6 @@ for line in sys.stdin:
                 }
             },
         }
-        if resume_mode and resume_mode != "unsupported":
-            key = "session_capabilities" if resume_mode == "snake" else "sessionCapabilities"
-            result["agentCapabilities"][key] = {"resume": {}, "close": {}}
-    elif method == "session/resume":
-        params = request["params"]
-        record("resume", servers=len(params["mcpServers"]), cwd_ok=os.path.samefile(params["cwd"], "."))
-        if resume_mode in {"error", "auth_error", "policy_error"}:
-            code, message = {
-                "error": (-32603, "Session unavailable"),
-                "auth_error": (-32000, "Authentication required"),
-                "policy_error": (-32000, "Account suspended"),
-            }[resume_mode]
-            send({"id": request["id"], "error": {"code": code, "message": message}})
-            continue
-        model, effort = "gemini-test", "low"
-        tier = "changed" if resume_mode == "tier_change" else "initial"
-        result = {"sessionId": params["sessionId"], **config(),
-                  "_meta": {"antigravity": {"tier": {"id": tier}}}}
-        advertise_commands(params["sessionId"], "review")
-    elif method == "session/close":
-        record("close")
     elif method == "session/new":
         record("new")
         if scenario == "post-init-exit":
@@ -162,8 +140,6 @@ for line in sys.stdin:
             )
             continue
         result = {"sessionId": "fake-session", **config()}
-        if resume_mode:
-            result["_meta"] = {"antigravity": {"tier": {"id": "initial"}}}
         if scenario == "variant-catalog":
             result["models"] = {
                 "currentModelId": f"{model}-{effort}",
@@ -178,7 +154,7 @@ for line in sys.stdin:
             advertise_commands("other-session", "other-command")
     elif method == "session/set_config_option":
         option, value = request["params"]["configId"], request["params"]["value"]
-        if scenario == "variant-catalog" or resume_mode:
+        if scenario == "variant-catalog":
             record("config", option=option, value=value)
         if option == "model":
             if scenario != "variant-catalog" or value in variant_models:
@@ -192,12 +168,12 @@ for line in sys.stdin:
     elif method == "session/prompt":
         prompt_seq += 1
         blocks = request.get("params", {}).get("prompt", [])
-        texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-        if resume_mode:
-            record("prompt", seq=prompt_seq, replay=any("<astrbot_history>" in t for t in texts))
-        else:
-            record("prompt", seq=prompt_seq, texts=texts,
-                   block_types=[b.get("type") for b in blocks if isinstance(b, dict)])
+        record(
+            "prompt",
+            seq=prompt_seq,
+            texts=[b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"],
+            block_types=[b.get("type") for b in blocks if isinstance(b, dict)],
+        )
         cur = active_scenario()
         if cur in {"builtin-search", "builtin-search-over-budget"}:
             for index in range(2 if cur == "builtin-search-over-budget" else 1):

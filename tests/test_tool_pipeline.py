@@ -52,8 +52,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def prepare_tool_runner(
         self, *, builtins=False, execution_timeout=2, initial_user=None, native_step_budget=False,
-        step=None, finish_run=None, lazy_no_args=None, bare_notification=False,
-        session_id="max-steps", **settings,
+        step=None, finish_run=None, lazy_no_args=None, bare_notification=False, **settings,
     ):
         class RunnerResponse(Response):
             is_chunk = False
@@ -104,7 +103,7 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
                     return
                 stream = provider.text_chat_stream(
                     contexts=self.run_context.messages,
-                    session_id=session_id,
+                    session_id="max-steps",
                     func_tool=self.req.func_tool,
                     abort_signal=self._abort_signal,
                     extra_user_content_parts=getattr(self.req, "extra_user_content_parts", None),
@@ -141,33 +140,6 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         if not native_step_budget:
             runner.MAX_STEPS_REACHED_PROMPT = "Step budget exhausted. Summarize the results."
         return runner, provider, fallback, launches, self.log
-
-    async def test_transient_native_run_keeps_tool_handoff_without_persistence(self):
-        run_id = "agy-native-run:临时编号"
-        runner, provider, fallback, launches, _ = await self.prepare_tool_runner(
-            session_id=run_id, experimental_session_resume=True,
-        )
-        runtime = provider.runtime
-        runtime.instance_identity = "instance"
-        self.assertTrue(runtime.resume_enabled)
-        key = digest([run_id, None])
-        with (patch.object(runtime, "try_resume") as resume,
-              patch.object(runtime, "checkpoint_resumable") as checkpoint):
-            call = (await self.run_step(runner))[-1]
-            self.assertIn(key, runtime.turns)
-            self.assertFalse(runtime.sessions[key].persistable)
-            self.assertIsNone(runtime.sessions[key].persisted_slot_id)
-            runner.run_context.messages.extend(self.exchange(
-                call.tools_call_ids[0], call.tools_call_args[0], "工具已完成",
-            ))
-            final = (await self.run_step(runner))[-1]
-            self.assertEqual(final.completion_text, "工具已完成")
-            self.assertFalse(runtime.turns)
-            self.assertEqual((launches.call_count, fallback.calls), (1, 0))
-            resume.assert_not_called()
-            checkpoint.assert_not_called()
-        await provider.terminate()
-        self.assertFalse(runtime.resume_root.exists())
 
     async def test_issue110_user_materials_and_temporary_parts_reach_cli_once(self):
         handle = "native-input:core-input-" + "a" * 32
@@ -593,6 +565,19 @@ class ToolPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_late_result_rejected(runner, fallback)
         self.assertEqual(launches.call_count, 2)
         self.assertEqual(len(self.prompts(log)), 1)
+
+    async def test_login_after_handoff_rejects_backfill_without_replay(self):
+        runner, provider, fallback, launches, _ = await self.tool_runner()
+        turn = next(iter(provider.runtime.turns.values()))
+        original = turn.waiting["client"]
+        provider.runtime.invalidate_auth()
+        self.assertFalse(original.alive)
+        await asyncio.wait_for(turn.task, 5)
+        await self.assert_direct_error(runner, "TOOL_STALE")
+        result = await self.run_step(runner)
+        self.assertEqual(result[-1].role, "err")
+        self.assertEqual((launches.call_count, fallback.calls), (1, 0))
+        self.assertFalse(provider.runtime.sessions)
 
     async def test_tool_result_without_timeout_still_rejects_stale_history(self):
         runner, provider, fallback, launches, _ = await self.tool_runner()

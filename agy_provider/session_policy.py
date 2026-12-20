@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass, field
-from typing import NamedTuple
 
 from .messages import ConversationInput, is_plain_assistant
 
@@ -203,60 +202,6 @@ def decide_reuse(
             unique.append(reason)
     reuse = not unique and history_relation in {"exact", "host_append"}
     return ReuseDecision(reuse=reuse, reasons=unique, history_relation=history_relation)
-
-
-def match_persisted_binding(
-    record, *, expected_provider_hash, expected_instance_identity, expected_session_key,
-    expected_auth_epoch, expected_auth_bridge, expected_cli_identity, expected_cli_version,
-    expected_policy_fingerprint, expected_agents_md_hash, now,
-) -> str | None:
-    """按固定优先级检查磁盘绑定，不访问文件系统。"""
-    if record.expires_at <= now:
-        return "expired"
-    if (record.provider_id_hash != expected_provider_hash
-            or record.instance_identity != expected_instance_identity
-            or record.session_key != expected_session_key):
-        return "identity_mismatch"
-    if record.auth_epoch != expected_auth_epoch or record.auth_bridge != expected_auth_bridge:
-        return "auth_changed"
-    if (not expected_cli_identity or list(expected_cli_identity) != record.cli_identity
-            or record.cli_version != expected_cli_version):
-        return "cli_changed"
-    if record.policy_fingerprint != expected_policy_fingerprint:
-        return "policy_changed"
-    if record.agents_md_hash != expected_agents_md_hash:
-        return "agents_tampered"
-    return None
-
-
-class _PersistedView(NamedTuple):
-    host_expected: list[str]
-    system_hash: str
-    system_structured: bool
-    model: str
-    effort: str
-    tool_hash: str
-    allow_builtins: bool
-    client: object
-    broker: None = None
-
-
-class _AvailableClient:
-    alive = True
-
-
-def check_persisted_reuse(
-    record, request, model, effort, snapshot, *, allow_builtins=False, tombstone=None,
-) -> ReuseDecision:
-    """仅替代已退出的客户端，历史、工具和上下文沿用在线判定。"""
-    view = _PersistedView(
-        record.host_expected, record.system_hash, record.system_structured, record.model,
-        record.effort, record.tool_hash, record.allow_builtins, _AvailableClient(),
-    )
-    return decide_reuse(
-        view, request, model, effort, snapshot,
-        allow_builtins=allow_builtins, tombstone=tombstone,
-    )
 
 
 def classify_rebuild(

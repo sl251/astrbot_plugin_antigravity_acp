@@ -14,7 +14,6 @@ PURE_LEAF_MODULES = (
     "tool_schema",
     "tool_snapshot",
     "session_policy",
-    "session_resume",
     "messages",
     "schema_formats",
     "schema_regex",
@@ -117,19 +116,16 @@ class ArchitectureBoundaryTests(unittest.TestCase):
     def test_pure_leaf_modules_have_no_host_or_runtime_dependencies(self):
         forbidden_internal = set(CORE_RUNTIME_MODULES) | HOST_ADAPTER_MODULES
         for mod in PURE_LEAF_MODULES:
-            forbidden_external = {"astrbot", "logging"}
-            if mod == "session_resume":
-                forbidden_external.add("asyncio")
             path = PKG_ROOT / f"{mod}.py"
             with self.subTest(module=mod):
                 for node, _ in _iter_imports(path):
                     if isinstance(node, ast.Import):
                         for alias in node.names:
                             top = alias.name.split(".")[0]
-                            self.assertNotIn(top, forbidden_external)
+                            self.assertNotIn(top, {"astrbot", "logging"})
                     elif isinstance(node, ast.ImportFrom) and node.level == 0:
                         top = (node.module or "").split(".")[0]
-                        self.assertNotIn(top, forbidden_external)
+                        self.assertNotIn(top, {"astrbot", "logging"})
                     targets = _resolved_internal_targets(mod, node)
                     self.assertFalse(
                         forbidden_internal.intersection(targets),
