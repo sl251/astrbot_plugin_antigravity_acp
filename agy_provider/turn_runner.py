@@ -341,12 +341,14 @@ def finalize_turn_done(runtime, session, state: TurnExecutionState, hooks: TurnH
                     "TOOL_PERMISSION",
                     "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
                     "当前会话未启用工具，请继续正常提问。",
+                    no_retry=True,
                 )
             raise AgyError(
                 "TOOL_PERMISSION",
                 "AGY 工具权限请求被安全策略拒绝，随后 CLI 结束了本轮且未返回正文。"
                 "可能是内置工具被拒后 CLI 未将拒绝结果回喂模型；"
                 "请使用已暴露的 AstrBot MCP 工具，或改用纯聊天模式。",
+                no_retry=True,
             )
         raise AgyError("EMPTY", "AGY 没有返回正文。")
     if stripped_notices:
