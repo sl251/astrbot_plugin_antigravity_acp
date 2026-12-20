@@ -638,6 +638,7 @@ async def run_stream_turn(
                 await turn.aclose()
             # 下游已接收终态且事件源正常收尾后，才允许挂起本轮。
             if (state.persistable and state.completed and state.done_delivered
+                    and (state.host_signal is None or not state.host_signal.is_set())
                     and not state.local_meter.context["upstream_compaction_detected"]):
                 runtime.checkpoint_resumable(session, state.key, state.provider_id)
         except (asyncio.CancelledError, GeneratorExit) as exc:
