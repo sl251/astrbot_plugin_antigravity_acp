@@ -348,121 +348,122 @@
       </div>
     </section>
 
-    <!-- 弹窗 1：添加 / 编辑模型 -->
-    <div id="modal-form" class="modal-backdrop" hidden>
-      <section class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-form-title">
-        <div class="card-head">
-          <h2 id="modal-form-title" data-i18n="ui88">添加模型</h2>
-          <button id="modal-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui89">关闭</button>
-        </div>
-        <div class="card-body">
-          <div id="form-id-row" class="routing-strip" hidden>
-            <span class="small" data-i18n="ui90">实例 ID</span>
-            <code id="form-id-val"></code>
-          </div>
-          <form id="model-form">
-            <div class="fields">
-              <div class="field field-wide">
-                <label for="model" data-i18n="ui91">Gemini 模型</label>
-                <select id="model" disabled><option value="" data-i18n="ui92">先完成环境检测</option></select>
-              </div>
-              <div id="form-model-warn" class="alert alert-warn field-wide" hidden data-i18n="ui93">
-                更换底层模型后，下次对话将重建会话上下文，原有 ID 绑定保留。
-              </div>
-              <div class="field">
-                <label for="effort" data-i18n="ui94">思考强度</label>
-                <select id="effort" disabled><option value="default" data-i18n="ui95">跟随全局</option></select>
-              </div>
-              <div class="field">
-                <label for="tools-mode" data-i18n="ui96">实例模式</label>
-                <select id="tools-mode" disabled>
-                  <option value="chat" data-i18n="ui97">纯聊天</option>
-                  <option value="inherit" data-i18n="ui98">跟随总闸</option>
-                  <option value="tools" data-i18n="ui99">工具模式</option>
-                </select>
-              </div>
-            </div>
-            <div id="form-dup-warn" class="alert alert-warn" hidden data-i18n="ui100">
-              已存在完全相同的配置，无需重复添加。
-            </div>
-            <label id="use-default-row" class="checkbox">
-              <input id="use-default" type="checkbox">
-              <span data-i18n="ui101">设为全局默认模型</span>
-            </label>
-            <div class="modal-foot">
-              <button id="modal-cancel" class="btn btn-ghost" type="button" data-i18n="ui102">取消</button>
-              <button id="apply" class="btn btn-primary" type="submit" disabled data-i18n="ui103">保存</button>
-            </div>
-          </form>
-        </div>
-      </section>
-    </div>
-
-    <!-- 弹窗 2：停用 / 删除影响预览与安全迁移 -->
-    <div id="modal-impact" class="modal-backdrop" hidden>
-      <section class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="impact-title">
-        <div class="card-head">
-          <h2 id="impact-title" data-i18n="ui104">确认操作</h2>
-          <button id="impact-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui105">关闭</button>
-        </div>
-        <div class="card-body">
-          <div id="impact-kv" class="impact-list"></div>
-          <div id="impact-mig-wrap" class="field" hidden>
-            <label for="impact-mig-select" data-i18n="ui106">将全局默认切换为</label>
-            <select id="impact-mig-select"></select>
-          </div>
-          <p class="small" data-i18n="ui107">未全库扫描重启前会话绑定；下线后旧会话将回落到全局默认。</p>
-          <div class="modal-foot">
-            <button id="impact-cancel" class="btn btn-ghost" type="button" data-i18n="ui108">取消</button>
-            <button id="impact-confirm" class="btn btn-danger-soft" type="button" data-i18n="ui109">确认</button>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <dialog id="risk-confirm" class="card session-dialog" aria-labelledby="risk-title">
-      <h2 id="risk-title" data-i18n="ui123">账号风险与使用边界</h2>
-      <a href="https://antigravity.google/terms" target="_blank" rel="noopener noreferrer" data-i18n="ui124">阅读 Google 官方服务条款（新窗口）</a>
-      <p data-i18n="ui125">使用 ACP 接入第三方应用时，Google 可能要求验证身份、限制使用或停用账号。</p>
-      <p data-i18n="ui126">建议仅供个人使用。请使用本人账号，遵守服务条款和配额，不共享凭据，不高频请求或滥用自动化。出现验证或限制提示时，请停止重试，在官方客户端核对账号状态。</p>
-      <p class="hint-text" data-i18n="ui127">插件提供本地限流、停止重试和脱敏诊断，但不能保证账号不被限制或封禁。</p>
-      <label class="checkbox">
-        <input id="risk-read" type="checkbox">
-        <span data-i18n="ui128">我已阅读并理解上述风险</span>
-      </label>
-      <div id="risk-error" role="alert" class="alert alert-error" data-i18n="ui131" hidden>未能保存确认，请刷新页面核对状态后再试。</div>
-      <div class="modal-foot">
-        <button id="risk-later" class="btn btn-ghost" type="button" data-i18n="ui129">稍后</button>
-        <button id="risk-submit" class="btn btn-primary" type="button" disabled data-i18n="ui130">确认</button>
-      </div>
-    </dialog>
-
-    <dialog id="session-confirm" class="card session-dialog" aria-labelledby="session-confirm-text">
-      <p id="session-confirm-text" data-i18n="ui110">释放这个 ACP 会话。下次消息将依据 AstrBot 历史重新建立连接。</p>
-      <div class="modal-foot">
-        <button id="session-cancel" class="btn btn-ghost" type="button" autofocus data-i18n="ui111">取消</button>
-        <button id="session-submit" class="btn btn-danger-soft" type="button" data-i18n="ui112">确认重建</button>
-      </div>
-    </dialog>
-
-    <!-- 弹窗 3：管理员指令帮助（按需展开，不占监控主页面） -->
-    <div id="modal-commands" class="modal-backdrop" hidden>
-      <section class="card modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="commands-title">
-        <div class="card-head">
-          <h2 id="commands-title" data-i18n="ui113">聊天管理员指令</h2>
-          <button id="commands-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui114">关闭</button>
-        </div>
-        <div class="card-body">
-          <p class="small" data-i18n="ui115">仅限 AstrBot 管理员在插件启用且消息分发给插件的私聊或群聊中使用；非管理员将收到固定拒绝提示。</p>
-          <div id="commands-list" class="commands-list"></div>
-        </div>
-      </section>
-    </div>
-
     <footer class="footer">
       <span id="copy-status" class="copy-toast" role="status"></span>
     </footer>
   </main>
+
+  <!-- 弹窗 1：添加 / 编辑模型 -->
+  <div id="modal-form" class="modal-backdrop" hidden>
+    <section class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-form-title">
+      <div class="card-head">
+        <h2 id="modal-form-title" data-i18n="ui88">添加模型</h2>
+        <button id="modal-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui89">关闭</button>
+      </div>
+      <div class="card-body">
+        <div id="form-id-row" class="routing-strip" hidden>
+          <span class="small" data-i18n="ui90">实例 ID</span>
+          <code id="form-id-val"></code>
+        </div>
+        <form id="model-form">
+          <div class="fields">
+            <div class="field field-wide">
+              <label for="model" data-i18n="ui91">Gemini 模型</label>
+              <select id="model" disabled><option value="" data-i18n="ui92">先完成环境检测</option></select>
+            </div>
+            <div id="form-model-warn" class="alert alert-warn field-wide" hidden data-i18n="ui93">
+              更换底层模型后，下次对话将重建会话上下文，原有 ID 绑定保留。
+            </div>
+            <div class="field">
+              <label for="effort" data-i18n="ui94">思考强度</label>
+              <select id="effort" disabled><option value="default" data-i18n="ui95">跟随全局</option></select>
+            </div>
+            <div class="field">
+              <label for="tools-mode" data-i18n="ui96">实例模式</label>
+              <select id="tools-mode" disabled>
+                <option value="chat" data-i18n="ui97">纯聊天</option>
+                <option value="inherit" data-i18n="ui98">跟随总闸</option>
+                <option value="tools" data-i18n="ui99">工具模式</option>
+              </select>
+            </div>
+          </div>
+          <div id="form-dup-warn" class="alert alert-warn" hidden data-i18n="ui100">
+            已存在完全相同的配置，无需重复添加。
+          </div>
+          <label id="use-default-row" class="checkbox">
+            <input id="use-default" type="checkbox">
+            <span data-i18n="ui101">设为全局默认模型</span>
+          </label>
+          <div class="modal-foot">
+            <button id="modal-cancel" class="btn btn-ghost" type="button" data-i18n="ui102">取消</button>
+            <button id="apply" class="btn btn-primary" type="submit" disabled data-i18n="ui103">保存</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </div>
+
+  <!-- 弹窗 2：停用 / 删除影响预览与安全迁移 -->
+  <div id="modal-impact" class="modal-backdrop" hidden>
+    <section class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="impact-title">
+      <div class="card-head">
+        <h2 id="impact-title" data-i18n="ui104">确认操作</h2>
+        <button id="impact-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui105">关闭</button>
+      </div>
+      <div class="card-body">
+        <div id="impact-kv" class="impact-list"></div>
+        <div id="impact-mig-wrap" class="field" hidden>
+          <label for="impact-mig-select" data-i18n="ui106">将全局默认切换为</label>
+          <select id="impact-mig-select"></select>
+        </div>
+        <p class="small" data-i18n="ui107">未全库扫描重启前会话绑定；下线后旧会话将回落到全局默认。</p>
+        <div class="modal-foot">
+          <button id="impact-cancel" class="btn btn-ghost" type="button" data-i18n="ui108">取消</button>
+          <button id="impact-confirm" class="btn btn-danger-soft" type="button" data-i18n="ui109">确认</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="risk-confirm" class="card session-dialog" aria-labelledby="risk-title">
+    <h2 id="risk-title" data-i18n="ui123">账号风险与使用边界</h2>
+    <a href="https://antigravity.google/terms" target="_blank" rel="noopener noreferrer" data-i18n="ui124">阅读 Google 官方服务条款（新窗口）</a>
+    <p data-i18n="ui125">使用 ACP 接入第三方应用时，Google 可能要求验证身份、限制使用或停用账号。</p>
+    <p data-i18n="ui126">建议仅供个人使用。请使用本人账号，遵守服务条款和配额，不共享凭据，不高频请求或滥用自动化。出现验证或限制提示时，请停止重试，在官方客户端核对账号状态。</p>
+    <p class="hint-text" data-i18n="ui127">插件提供本地限流、停止重试和脱敏诊断，但不能保证账号不被限制或封禁。</p>
+    <label class="checkbox">
+      <input id="risk-read" type="checkbox">
+      <span data-i18n="ui128">我已阅读并理解上述风险</span>
+    </label>
+    <div id="risk-error" role="alert" class="alert alert-error" data-i18n="ui131" hidden>未能保存确认，请刷新页面核对状态后再试。</div>
+    <div class="modal-foot">
+      <button id="risk-later" class="btn btn-ghost" type="button" data-i18n="ui129">稍后</button>
+      <button id="risk-submit" class="btn btn-primary" type="button" disabled data-i18n="ui130">确认</button>
+    </div>
+  </dialog>
+
+  <dialog id="session-confirm" class="card session-dialog" aria-labelledby="session-confirm-text">
+    <p id="session-confirm-text" data-i18n="ui110">释放这个 ACP 会话。下次消息将依据 AstrBot 历史重新建立连接。</p>
+    <div class="modal-foot">
+      <button id="session-cancel" class="btn btn-ghost" type="button" autofocus data-i18n="ui111">取消</button>
+      <button id="session-submit" class="btn btn-danger-soft" type="button" data-i18n="ui112">确认重建</button>
+    </div>
+  </dialog>
+
+  <!-- 弹窗 3：管理员指令帮助（按需展开，不占监控主页面） -->
+  <div id="modal-commands" class="modal-backdrop" hidden>
+    <section class="card modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="commands-title">
+      <div class="card-head">
+        <h2 id="commands-title" data-i18n="ui113">聊天管理员指令</h2>
+        <button id="commands-close" class="btn btn-ghost btn-sm" type="button" data-i18n="ui114">关闭</button>
+      </div>
+      <div class="card-body">
+        <p class="small" data-i18n="ui115">仅限 AstrBot 管理员在插件启用且消息分发给插件的私聊或群聊中使用；非管理员将收到固定拒绝提示。</p>
+        <div id="commands-list" class="commands-list"></div>
+      </div>
+    </section>
+  </div>
+
   <script type="module" src="./app.js"></script>
 </body>
 </html>

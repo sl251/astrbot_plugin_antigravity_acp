@@ -223,10 +223,11 @@ body {
   margin: 0;
   padding: 0;
   min-width: 0;
-  overflow-x: clip;
 }
 
 body {
+  /* 保持 html 的 overflow 为 visible，让 body.has-modal 的锁滚传递到视口。 */
+  overflow-x: clip;
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
@@ -2546,7 +2547,7 @@ code {
   color: var(--muted);
 }
 
-/* 弹窗覆盖层 */
+/* 与原生 dialog 遮罩同色，避免在 iframe 内的原生 select 祖先上使用滤镜或变换。 */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -2555,8 +2556,7 @@ code {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: color-mix(in srgb, var(--bg) 72%, transparent);
-  backdrop-filter: blur(3px);
+  background: rgb(0 0 0 / 38%);
 }
 
 .modal-card {
