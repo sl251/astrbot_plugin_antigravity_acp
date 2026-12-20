@@ -125,6 +125,7 @@ export function mountCustomSelects({
   const bySelect = new WeakMap();
   let openEntry = null;
   let disposed = false;
+  let typeaheadOwner = null;
   let typeaheadBuffer = "";
   let typeaheadTimer = null;
   let repositionRaf = null;
@@ -135,6 +136,7 @@ export function mountCustomSelects({
   function clearTypeahead() {
     clearTimeout(typeaheadTimer);
     typeaheadTimer = null;
+    typeaheadOwner = null;
     typeaheadBuffer = "";
   }
 
@@ -323,7 +325,13 @@ export function mountCustomSelects({
     const gap = 6;
     const margin = 8;
     const maxCap = 280;
-    const maxViewportWidth = Math.max(120, Math.floor(vw - margin * 2));
+    const maxViewportWidth = Math.floor(vw - margin * 2);
+    const maxViewportHeight = Math.floor(vh - margin * 2);
+    // 空间连一行可操作选项都无法容纳时，不制造不可操作或越界的浮层。
+    if (maxViewportWidth < 44 || maxViewportHeight < 44) {
+      close(entry, false);
+      return;
+    }
     const desiredMin = entry.variant === "ghost" ? Math.max(rect.width, 128) : rect.width;
     const minWidth = Math.min(Math.ceil(desiredMin), maxViewportWidth);
     const maxWidth = entry.variant === "default"
@@ -363,7 +371,7 @@ export function mountCustomSelects({
       }
     } else {
       // 极矮视口上下皆不足以容纳单行选项时，收敛在视口安全边距内避免被 iframe 裁切。
-      const maxHeight = Math.max(44, Math.min(maxCap, Math.floor(vh - margin * 2)));
+      const maxHeight = Math.min(maxCap, maxViewportHeight);
       style.maxHeight = `${maxHeight}px`;
       style.top = `${margin}px`;
       style.bottom = "auto";
@@ -407,6 +415,7 @@ export function mountCustomSelects({
       rebuildOptions(entry, nextOptions);
     }
     entry.trigger.disabled = Boolean(entry.select.disabled);
+    if (entry.trigger.disabled && typeaheadOwner === entry) clearTypeahead();
     syncSelectedState(entry);
     syncAccessibleLabels(entry);
     if (entry.open) {
@@ -434,6 +443,7 @@ export function mountCustomSelects({
 
   function close(entry = openEntry, restoreFocus = false) {
     if (!entry || !entry.open) return false;
+    if (typeaheadOwner === entry) clearTypeahead();
     entry.open = false;
     entry.listbox.hidden = true;
     entry.listbox.remove?.();
@@ -465,12 +475,15 @@ export function mountCustomSelects({
     if (entry.trigger.disabled || safeClosest(entry.trigger, "[hidden]")) return false;
     if (!entry.options.some(opt => !opt.disabled)) return false;
     if (openEntry && openEntry !== entry) close(openEntry, false);
+    clearTypeahead();
 
     suppressPointerHover = fromKeyboard;
     entry.open = true;
     openEntry = entry;
-    if (entry.listbox.parentElement !== document.body) {
-      document.body?.appendChild?.(entry.listbox);
+    // 弹窗外层是语义 dialog；弹层与滚动卡片同级，不受卡片 overflow 裁切。
+    const popupRoot = safeClosest(entry.trigger, '[role="dialog"][aria-modal="true"]') || document.body;
+    if (entry.listbox.parentElement !== popupRoot) {
+      popupRoot?.appendChild?.(entry.listbox);
     }
     entry.listbox.hidden = false;
     entry.trigger.setAttribute("aria-expanded", "true");
@@ -522,6 +535,10 @@ export function mountCustomSelects({
   }
 
   function handleTypeahead(entry, key) {
+    if (typeaheadOwner !== entry) {
+      clearTypeahead();
+      typeaheadOwner = entry;
+    }
     const prevBuffer = typeaheadBuffer;
     const isSpace = key === " ";
     if (isSpace && !prevBuffer) return false;
@@ -531,6 +548,7 @@ export function mountCustomSelects({
     typeaheadTimer = setTimeout(() => {
       typeaheadBuffer = "";
       typeaheadTimer = null;
+      typeaheadOwner = null;
     }, 500);
 
     const currentIndex = entry.open
@@ -769,15 +787,21 @@ export function mountCustomSelects({
   }
 
   function onDocumentPointerDown(event) {
-    if (!openEntry) return;
     const target = event.target;
+    if (typeaheadOwner && !containsNode(typeaheadOwner.trigger, target) && !containsNode(typeaheadOwner.listbox, target)) {
+      clearTypeahead();
+    }
+    if (!openEntry) return;
     if (containsNode(openEntry.trigger, target) || containsNode(openEntry.listbox, target)) return;
     close(openEntry, false);
   }
 
   function onDocumentFocusIn(event) {
-    if (!openEntry) return;
     const target = event.target;
+    if (typeaheadOwner && !containsNode(typeaheadOwner.trigger, target) && !containsNode(typeaheadOwner.listbox, target)) {
+      clearTypeahead();
+    }
+    if (!openEntry) return;
     if (containsNode(openEntry.trigger, target) || containsNode(openEntry.listbox, target)) return;
     close(openEntry, false);
   }
@@ -795,6 +819,7 @@ export function mountCustomSelects({
   }
 
   function onWindowBlur() {
+    clearTypeahead();
     if (!openEntry) return;
     close(openEntry, false);
   }

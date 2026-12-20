@@ -99,6 +99,10 @@ class Element {
     return collectNodes(this).slice(1).filter(node => node.tabIndex >= 0);
   }
   closest(selector) {
+    if (selector === '[role="dialog"][aria-modal="true"]') {
+      return this.getAttribute("role") === "dialog" && this.getAttribute("aria-modal") === "true"
+        ? this : this.parentElement?.closest(selector) ?? null;
+    }
     if (selector !== "[hidden]") throw new Error("Unsupported selector");
     return this.hidden ? this : this.parentElement?.closest(selector) ?? null;
   }
@@ -4796,5 +4800,81 @@ test("自绘下拉控件审查回归：滚动条焦点转发、键盘防悬停�
   dailyTrigger.click();
   assert.equal(dailyListbox.style.left, "512px");
   assert.ok(parseInt(dailyListbox.style.left, 10) + 320 <= 878 - 8);
+  ui.api.dispose();
+});
+
+test("modal listbox stays in accessible modal but outside scroll card; extreme viewport closes cleanly", async () => {
+  const ui = await boot(base());
+  const modal = ui.get("modal-form");
+  const trigger = ui.api.selects.getTrigger("model");
+  const listbox = ui.api.selects.getListbox("model");
+  assert.match(html, /<div id="modal-form" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-form-title" hidden>/);
+  assert.match(html, /<div id="modal-impact" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="impact-title" hidden>/);
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  modal.hidden = false;
+  const card = new Element("section");
+  modal.appendChild(card);
+  card.appendChild(trigger);
+  ui.doc.documentElement.clientWidth = 95;
+  ui.doc.documentElement.clientHeight = 80;
+  trigger.getBoundingClientRect = () => ({left: 20, right: 90, top: 20, bottom: 60, width: 70, height: 40});
+  listbox.getBoundingClientRect = () => ({width: 79, height: 64});
+  trigger.click();
+  assert.equal(listbox.parentElement, modal);
+  assert.notEqual(listbox.parentElement, card);
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.equal(parseInt(listbox.style.maxWidth, 10), 79);
+  assert.ok(parseInt(listbox.style.maxHeight, 10) <= 64);
+  trigger.click();
+  ui.doc.documentElement.clientWidth = 30;
+  ui.doc.documentElement.clientHeight = 40;
+  trigger.click();
+  assert.equal(listbox.parentElement, null);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(trigger.getAttribute("aria-controls"), null);
+  assert.equal(trigger.getAttribute("aria-activedescendant"), null);
+  ui.api.dispose();
+});
+
+test("typeahead is scoped to focused select and reset on all close paths", async () => {
+  const ui = await boot({...base(), report: {...base().report, selected_model: "f", models: [
+    {id: "f", name: "Flash"}, {id: "fp", name: "FP Mix"}, {id: "p", name: "Premium"},
+  ]}});
+  const trigger = ui.api.selects.getTrigger("model");
+  const listbox = ui.api.selects.getListbox("model");
+  const other = ui.api.selects.getTrigger("effort");
+  const press = (node, key) => node.dispatch("keydown", {key});
+  // Open, leave partial typeahead, pointer-close, reopen; Space must commit instead of searching stale prefix.
+  for (const closeBy of [
+    () => trigger.click(),
+    () => ui.handlers.pointerdown({target: other}),
+    () => ui.handlers.focusin({target: other}),
+    () => ui.handlers.blur({}),
+    () => listbox.children[1].click(),
+    () => ui.api.selects.closeAll(),
+  ]) {
+    trigger.click();
+    press(trigger, "f");
+    closeBy();
+    assert.equal(ui.api.selects.isOpen("model"), false);
+    // No reopening between close and typed prefix: stale "f" would match FP Mix.
+    ui.get("model").value = "f";
+    ui.api.selects.sync("model");
+    press(trigger, "p");
+    assert.equal(ui.get("model").value, "p");
+    trigger.click();
+    press(trigger, " ");
+    assert.equal(ui.api.selects.isOpen("model"), false);
+  }
+  // Closed Typeahead remains useful within one focused trigger, but cannot survive leaving it.
+  press(trigger, "f");
+  ui.handlers.focusin({target: other});
+  press(trigger, "p");
+  assert.equal(ui.get("model").value, "p");
+  press(trigger, "f");
+  ui.handlers.blur({});
+  press(trigger, "p");
+  assert.equal(ui.get("model").value, "p");
   ui.api.dispose();
 });
