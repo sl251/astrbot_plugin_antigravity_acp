@@ -1066,7 +1066,13 @@ assert not store.delete(key)
 record = PersistedSessionRecord.from_dict(json.loads(store.index.read_bytes())["records"][key])
 new, path, lease = store.allocate_slot()
 try:
-    assert not store.save(replace(record, slot_id=new, session_key="b" * 64))
+    try:
+        store.save(replace(record, slot_id=new, session_key="b" * 64))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("旧槽位不可淘汰时不应允许突破 max_slots 提交。")
+    assert list(json.loads(store.index.read_bytes())["records"]) == [key]
     assert store.prune_expired(now=record.expires_at + 1) == 0
     store.purge_all()
     assert all((root / item).is_dir() for item in (slot, orphan, new))
@@ -1684,3 +1690,74 @@ finally:
             with self.assertRaises(ValueError):
                 store.save(r4, protected_slots={r2.slot_id, r3.slot_id})
             self.assertEqual(store.index.read_bytes(), before)
+
+    def test_max_slots_rejects_when_all_existing_slots_protected_or_locked(self):
+        store = ResumeStore(self.root / "max-slots", max_slots=1)
+
+        def make_entry(tag: str, updated_at: float, *, slot_id: str | None = None):
+            if slot_id is None:
+                slot, _, lease = store.allocate_slot()
+                lease.release()
+            else:
+                slot = slot_id
+            return PersistedSessionRecord.from_dict({
+                "schema_version": session_resume.RESUME_SCHEMA_VERSION,
+                "slot_id": slot,
+                "acp_session_id": f"sess-{tag}",
+                "session_key": digest(["max-slots", tag]),
+                "provider_id_hash": digest("p"),
+                "instance_identity": "inst",
+                "auth_epoch": "a" * 32,
+                "auth_bridge": False,
+                "cli_identity": ["fake", 1, 2, 3, 4, 5],
+                "cli_version": "1.6.1",
+                "tier_id": "free",
+                "policy_fingerprint": digest("pol"),
+                "system_hash": digest("sys"),
+                "system_structured": False,
+                "agents_md_hash": digest("agents"),
+                "model": "gemini-test",
+                "effort": "high",
+                "tool_hash": "",
+                "allow_builtins": False,
+                "read_allowed": False,
+                "search_allowed": False,
+                "has_mcp": False,
+                "had_transient": False,
+                "turn_counter": 1,
+                "host_expected": [digest(f"h-{tag}")],
+                "sent_window_hashes": [],
+                "sent_window_omitted": 0,
+                "sent_window_hash": "",
+                "created_at": updated_at,
+                "updated_at": updated_at,
+                "expires_at": updated_at + RESUME_TTL_SECONDS,
+            })
+
+        r1 = make_entry("one", 200.0)
+        store.save(r1)
+        before = store.index.read_bytes()
+
+        # 所有旧槽位受保护时不得突破 max_slots 写入。
+        r2 = make_entry("two", 300.0)
+        with self.assertRaises(ValueError):
+            store.save(r2, protected_slots={r1.slot_id})
+        self.assertEqual(store.index.read_bytes(), before)
+
+        # 所有旧槽位被 SlotLease 占用时同样拒绝突破 max_slots 写入。
+        held = SlotLease.try_acquire(store.root, r1.slot_id)
+        self.assertIsNotNone(held)
+        try:
+            with self.assertRaises(ValueError):
+                store.save(r2)
+            self.assertEqual(store.index.read_bytes(), before)
+        finally:
+            held.release()
+
+        # 同槽位较旧时间戳同样拒绝回退覆盖。
+        older_same_slot = replace(
+            r1, updated_at=100.0, created_at=100.0, expires_at=100.0 + RESUME_TTL_SECONDS,
+        )
+        with self.assertRaises(ValueError):
+            store.save(older_same_slot)
+        self.assertEqual(store.index.read_bytes(), before)

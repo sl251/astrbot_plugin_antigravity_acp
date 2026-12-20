@@ -722,8 +722,10 @@ class ResumeStore:
                 raise ValueError("恢复绑定格式无效。")
             records = self._records.copy()
             previous = records.get(record.session_key)
-            if (previous is not None and previous.slot_id != record.slot_id
-                    and previous.updated_at >= record.updated_at):
+            if previous is not None and (
+                (previous.slot_id != record.slot_id and previous.updated_at >= record.updated_at)
+                or (previous.slot_id == record.slot_id and previous.updated_at > record.updated_at)
+            ):
                 raise ValueError("存在更新的恢复绑定，拒绝用过期检查点覆盖。")
             records.pop(record.session_key, None)
             if any(item.slot_id == record.slot_id for item in records.values()):
@@ -749,6 +751,8 @@ class ResumeStore:
                     break
                 if item.slot_id != record.slot_id and reserve(item.slot_id):
                     del records[item.session_key]
+            if len(records) > self.max_slots:
+                raise ValueError("恢复槽位数量超出上限，拒绝写入。")
             # 先按数量再按实际序列化字节预算执行 LRU 淘汰，确保写入后仍可被完整读回。
             encoded = _encode_index(records)
             if len(encoded) > _INDEX_LIMIT:
