@@ -557,10 +557,12 @@ export function mountTurnHistory({window, Option, dom: {$, el, syncSelects}, sto
         Promise.allSettled(transitions.map(t => t.finished)).then(() => {
           if (store.isLive() && !turnHistoryOpen && token === turnHistoryAnimToken) {
             panel.hidden = true;
+            syncSelects?.("turn-history-instance");
           }
         });
       } else {
         panel.hidden = true;
+        syncSelects?.("turn-history-instance");
       }
     }
   }

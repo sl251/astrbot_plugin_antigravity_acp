@@ -4682,4 +4682,119 @@ test("自绘下拉控件在切页、隐藏、bfcache 与卸载时完整清理，
   assert.match(listboxDecls, /\boverflow-y:\s*auto\b/);
   assert.match(listboxDecls, /\boverscroll-behavior:\s*contain\b/);
   assert.match(declarationsFor(".custom-select-native"), /\bdisplay:\s*none\s*!important\b/);
+  // 防止多行长选项在 flex 纵向弹层中被压缩并与下一项文字重叠
+  assert.match(declarationsFor(".custom-select-option"), /\bflex:\s*0\s+0\s+auto\b/);
+  // 校验粗指针触控高度与高对比度勾选色契约
+  const cssText = readFileSync(new URL("../views/setup/style.css", import.meta.url), "utf8");
+  assert.match(cssText, /\.custom-select-option,\s*\.custom-select-listbox-sm\s+\.custom-select-option\s*\{\s*min-height:\s*44px;/);
+  assert.match(cssText, /\.custom-select-option\[aria-selected="true"\]\s+\.custom-select-option-check\s*\{\s*color:\s*HighlightText;/);
+});
+
+test("自绘下拉控件审查回归：滚动条焦点转发、键盘防悬停抢焦、空格筛选、视口防裁切与先关后派发", async () => {
+  const models = Array.from({length: 12}, (_, idx) => ({
+    id: `m-${idx}`,
+    name: idx === 5 ? "Gemini Flash" : `Gemini Model ${String(idx).padStart(2, "0")}`,
+  }));
+  const status = {
+    ...base(),
+    report: {...base().report, selected_model: "m-0", models},
+  };
+  const ui = await boot(status, {innerWidth: 893, innerHeight: 780});
+  // 模拟 Windows 15px 垂直滚动条：clientWidth 小于 window.innerWidth
+  ui.doc.documentElement.clientWidth = 878;
+  ui.doc.documentElement.clientHeight = 762;
+  ui.api.switchTab("models");
+  ui.get("open-add-model").click();
+
+  const modelSelect = ui.get("model");
+  const modelTrigger = ui.api.selects.getTrigger("model");
+  const modelListbox = ui.api.selects.getListbox("model");
+  let triggerRect = {left: 238, top: 371, right: 656, bottom: 409, width: 418, height: 38};
+  modelTrigger.getBoundingClientRect = () => triggerRect;
+  modelListbox.getBoundingClientRect = () => ({width: 418, height: 280});
+
+  // 1. 滚动条点击使焦点落入 listbox 后，方向键与 Tab 仍按触发器语义工作
+  modelTrigger.click();
+  modelListbox.focus();
+  assert.equal(ui.doc.activeElement, modelListbox);
+  modelListbox.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.dispatch("pointerup", {target: modelListbox});
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  modelListbox.focus();
+  modelListbox.dispatch("keydown", {key: "Tab"});
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(ui.doc.activeElement, modelTrigger);
+
+  // 2. 键盘滚动期间静止鼠标触发的 mouseenter 不得把高亮拉回，鼠标实际移动后恢复悬停高亮
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  modelTrigger.dispatch("keydown", {key: "ArrowDown"});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.children[0].mouseenter();
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-2");
+  modelListbox.children[3].dispatch("pointermove", {pointerType: "mouse", clientX: 300, clientY: 500});
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), "model-opt-3");
+
+  // 3. Typeahead 输入空格未命中时必须 preventDefault，避免释放空格误触按钮 click 关闭弹层
+  modelTrigger.dispatch("keydown", {key: "x"});
+  const spaceEvent = {key: " "};
+  modelTrigger.dispatch("keydown", spaceEvent);
+  assert.equal(spaceEvent.defaultPrevented, true);
+  assert.equal(ui.api.selects.isOpen("model"), true);
+
+  // IME 组合态与 Ctrl/Meta 修饰键不得劫持交互
+  const imeEvent = {key: "Enter", isComposing: true};
+  modelTrigger.dispatch("keydown", imeEvent);
+  assert.notEqual(imeEvent.defaultPrevented, true);
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  const ctrlEvent = {key: "ArrowDown", ctrlKey: true};
+  modelTrigger.dispatch("keydown", ctrlEvent);
+  assert.notEqual(ctrlEvent.defaultPrevented, true);
+
+  // 4. 提交选项先关闭弹层再触发 change，避免 onchange 回调看到尚未关闭的弹层
+  let openDuringChange = null;
+  const origOnChange = modelSelect.onchange;
+  modelSelect.onchange = (...args) => {
+    openDuringChange = ui.api.selects.isOpen("model");
+    return origOnChange?.(...args);
+  };
+  modelListbox.children[6].click();
+  assert.equal(openDuringChange, false);
+  assert.equal(modelSelect.value, "m-5");
+  modelSelect.onchange = origOnChange;
+
+  // 5. 触发器滚出视口时尝试打开应立即中止且不残留 aria-activedescendant
+  triggerRect = {left: 238, top: -60, right: 656, bottom: -22, width: 418, height: 38};
+  modelTrigger.click();
+  assert.equal(ui.api.selects.isOpen("model"), false);
+  assert.equal(modelTrigger.getAttribute("aria-expanded"), "false");
+  assert.equal(modelTrigger.getAttribute("aria-activedescendant"), null);
+
+  // 6. 极矮视口上下皆不足单行高度时收敛在视口安全边距内不越界；右缘非 ghost 控件扣除滚动条后优先右对齐
+  ui.doc.documentElement.clientHeight = 140;
+  triggerRect = {left: 238, top: 50, right: 656, bottom: 88, width: 418, height: 38};
+  modelTrigger.click();
+  assert.equal(ui.api.selects.isOpen("model"), true);
+  assert.equal(modelListbox.style.top, "8px");
+  assert.ok(parseInt(modelListbox.style.maxHeight, 10) <= 140 - 16);
+  modelTrigger.click();
+
+  ui.doc.documentElement.clientHeight = 762;
+  ui.api.switchTab("monitor");
+  ui.api.daily.invalidateDaily();
+  ui.api.renderDaily({
+    schema_version: 1,
+    range: {start: "2026-12-01", end: "2026-12-20", days: 90},
+    models: ["gemini-very-long-model"],
+    days: [],
+  });
+  const dailyTrigger = ui.api.selects.getTrigger("daily-model-filter");
+  const dailyListbox = ui.api.selects.getListbox("daily-model-filter");
+  dailyTrigger.getBoundingClientRect = () => ({left: 700, top: 200, right: 832, bottom: 232, width: 132, height: 32});
+  dailyListbox.getBoundingClientRect = () => ({width: 320, height: 80});
+  dailyTrigger.click();
+  assert.equal(dailyListbox.style.left, "512px");
+  assert.ok(parseInt(dailyListbox.style.left, 10) + 320 <= 878 - 8);
+  ui.api.dispose();
 });

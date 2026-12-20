@@ -135,6 +135,7 @@ export function mountProviders({document, Option, dom: {$, badge, dialogs, el, s
     closeFormModal(false);
     closeImpactModal(false);
     $("configured").replaceChildren();
+    syncSelects?.("model", "effort", "tools-mode");
   }
 
   function routingSignature() {

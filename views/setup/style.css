@@ -1907,6 +1907,7 @@ h2 {
 .tool-preview-actions select,
 .tool-preview-actions .custom-select-trigger {
   flex: 1 1 160px;
+  width: auto;
   text-overflow: ellipsis;
 }
 
@@ -2416,6 +2417,18 @@ select:focus {
   display: none !important;
 }
 
+.custom-select-sr-only {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
 .custom-select-trigger {
   display: inline-flex;
   align-items: center;
@@ -2512,6 +2525,7 @@ select:focus {
 
 .custom-select-option {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -2868,11 +2882,13 @@ body.has-modal {
     min-height: 36px;
   }
 
-  .custom-select-trigger-sm {
+  .custom-select-trigger-sm,
+  .custom-select-trigger-ghost {
     min-height: 36px;
   }
 
-  .custom-select-option {
+  .custom-select-option,
+  .custom-select-listbox-sm .custom-select-option {
     min-height: 44px;
   }
 }
@@ -2916,6 +2932,10 @@ body.has-modal {
 
   .custom-select-option[aria-selected="true"] {
     background: Highlight;
+    color: HighlightText;
+  }
+
+  .custom-select-option[aria-selected="true"] .custom-select-option-check {
     color: HighlightText;
   }
 }

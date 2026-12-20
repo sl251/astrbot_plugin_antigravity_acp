@@ -47,15 +47,18 @@ function readOptions(select) {
       const tag = String(opt.tagName || opt.tag || "").toLowerCase();
       return !tag || tag === "option";
     })
-    .map(opt => ({
-      value: String(opt.value ?? ""),
-      label: typeof opt.textContent === "string" && opt.textContent !== ""
-        ? opt.textContent
-        : typeof opt.text === "string"
-          ? opt.text
-          : String(opt.label ?? opt.textContent ?? ""),
-      disabled: Boolean(opt.disabled),
-    }));
+    .map(opt => {
+      const parentTag = String(opt.parentElement?.tagName || opt.parentElement?.tag || "").toLowerCase();
+      return {
+        value: String(opt.value ?? ""),
+        label: typeof opt.textContent === "string" && opt.textContent !== ""
+          ? opt.textContent
+          : typeof opt.text === "string"
+            ? opt.text
+            : String(opt.label ?? opt.textContent ?? ""),
+        disabled: Boolean(opt.disabled || (parentTag === "optgroup" && opt.parentElement?.disabled)),
+      };
+    });
 }
 
 function createChevron(svgNode) {
@@ -125,6 +128,9 @@ export function mountCustomSelects({
   let typeaheadBuffer = "";
   let typeaheadTimer = null;
   let repositionRaf = null;
+  let suppressPointerHover = false;
+  let lastPointerX = null;
+  let lastPointerY = null;
 
   function clearTypeahead() {
     clearTimeout(typeaheadTimer);
@@ -167,7 +173,19 @@ export function mountCustomSelects({
     return findNextEnabled(options, options.length - 1, -1);
   }
 
-  function setActiveIndex(entry, nextIndex, {scroll = true} = {}) {
+  function resolveSelectedIndex(entry) {
+    const count = entry.options.length;
+    if (!count) return -1;
+    if (typeof entry.select.selectedIndex === "number") {
+      return entry.select.selectedIndex >= 0 && entry.select.selectedIndex < count
+        ? entry.select.selectedIndex
+        : -1;
+    }
+    const selectedValue = String(entry.select.value ?? "");
+    return entry.options.findIndex(opt => opt.value === selectedValue);
+  }
+
+  function setActiveIndex(entry, nextIndex, {scroll = true, fromKeyboard = false} = {}) {
     const count = entry.optionNodes.length;
     if (!count || nextIndex < 0 || nextIndex >= count || entry.options[nextIndex]?.disabled) {
       entry.activeIndex = -1;
@@ -181,17 +199,20 @@ export function mountCustomSelects({
     });
     const activeNode = entry.optionNodes[nextIndex];
     entry.trigger.setAttribute("aria-activedescendant", activeNode.id);
-    if (scroll) scrollOptionIntoView(entry.listbox, activeNode);
+    if (scroll) {
+      // 键盘滚动期间屏蔽静止光标下方行触发的 mouseenter，避免高亮被指针拉回。
+      if (fromKeyboard) suppressPointerHover = true;
+      scrollOptionIntoView(entry.listbox, activeNode);
+    }
   }
 
   function syncSelectedState(entry) {
-    const selectedValue = String(entry.select.value ?? "");
-    const matched = entry.options.find(opt => opt.value === selectedValue) || entry.options[0] || null;
+    const selectedIndex = resolveSelectedIndex(entry);
+    const matched = selectedIndex >= 0 ? entry.options[selectedIndex] : null;
     const nextLabel = matched ? matched.label : "";
     if (entry.valueEl.textContent !== nextLabel) entry.valueEl.textContent = nextLabel;
     entry.optionNodes.forEach((node, index) => {
-      const selected = entry.options[index]?.value === selectedValue;
-      node.setAttribute("aria-selected", String(selected));
+      node.setAttribute("aria-selected", String(index === selectedIndex));
     });
   }
 
@@ -239,7 +260,19 @@ export function mountCustomSelects({
       optionEl.addEventListener("mousedown", event => {
         event.preventDefault?.();
       });
+      optionEl.addEventListener("pointermove", event => {
+        if (event?.pointerType === "touch") return;
+        const moved = event?.clientX !== lastPointerX || event?.clientY !== lastPointerY;
+        if (!moved) return;
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        suppressPointerHover = false;
+        if (!opt.disabled && entry.open && entry.activeIndex !== index) {
+          setActiveIndex(entry, index, {scroll: false});
+        }
+      });
       optionEl.addEventListener("mouseenter", () => {
+        if (suppressPointerHover) return;
         if (!opt.disabled && entry.open) setActiveIndex(entry, index, {scroll: false});
       });
       optionEl.addEventListener("click", event => {
@@ -255,9 +288,10 @@ export function mountCustomSelects({
       const keptIndex = previousActiveValue !== null
         ? nextOptions.findIndex(opt => opt.value === previousActiveValue && !opt.disabled)
         : -1;
-      const selectedIndex = nextOptions.findIndex(opt => opt.value === String(entry.select.value ?? "") && !opt.disabled);
+      const selectedIndex = resolveSelectedIndex(entry);
+      const validSelected = selectedIndex >= 0 && !nextOptions[selectedIndex]?.disabled ? selectedIndex : -1;
       const fallback = firstEnabledIndex(nextOptions);
-      setActiveIndex(entry, keptIndex >= 0 ? keptIndex : selectedIndex >= 0 ? selectedIndex : fallback, {scroll: false});
+      setActiveIndex(entry, keptIndex >= 0 ? keptIndex : validSelected >= 0 ? validSelected : fallback, {scroll: false});
     }
   }
 
@@ -266,8 +300,10 @@ export function mountCustomSelects({
     const {trigger, listbox} = entry;
     if (typeof trigger.getBoundingClientRect !== "function") return;
     const rect = trigger.getBoundingClientRect();
-    const vw = window.innerWidth || document.documentElement?.clientWidth || 1024;
-    const vh = window.innerHeight || document.documentElement?.clientHeight || 768;
+    // 优先使用不含滚动条的布局视口尺寸，防止 Windows 经典垂直滚动条遮挡靠右弹层。
+    const docEl = document.documentElement;
+    const vw = (docEl?.clientWidth > 0 ? docEl.clientWidth : 0) || window.innerWidth || 1024;
+    const vh = (docEl?.clientHeight > 0 ? docEl.clientHeight : 0) || window.innerHeight || 768;
 
     // 触发器不可见或已被滚出当前视口时自动收起，防止弹层悬空错位。
     if ((rect.width <= 0 && rect.height <= 0) || rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
@@ -287,15 +323,6 @@ export function mountCustomSelects({
     const gap = 6;
     const margin = 8;
     const maxCap = 280;
-    const spaceBelow = Math.max(0, vh - rect.bottom - gap - margin);
-    const spaceAbove = Math.max(0, rect.top - gap - margin);
-    const rowHeight = entry.variant === "default" ? 36 : 32;
-    const estimatedHeight = Math.min(maxCap, Math.max(44, entry.options.length * rowHeight + 10));
-    const minComfort = Math.min(estimatedHeight, 152);
-    const openAbove = spaceBelow < minComfort && spaceAbove > spaceBelow;
-    const availableHeight = openAbove ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(72, Math.min(maxCap, Math.floor(availableHeight)));
-
     const maxViewportWidth = Math.max(120, Math.floor(vw - margin * 2));
     const desiredMin = entry.variant === "ghost" ? Math.max(rect.width, 128) : rect.width;
     const minWidth = Math.min(Math.ceil(desiredMin), maxViewportWidth);
@@ -307,25 +334,48 @@ export function mountCustomSelects({
     if (!style) return;
     style.minWidth = `${minWidth}px`;
     style.maxWidth = `${maxWidth}px`;
-    style.maxHeight = `${maxHeight}px`;
     style.left = `${margin}px`;
     style.right = "auto";
 
-    if (openAbove) {
-      style.top = "auto";
-      style.bottom = `${Math.max(margin, Math.round(vh - rect.top + gap))}px`;
-      listbox.dataset.placement = "top";
+    const spaceBelow = Math.max(0, vh - rect.bottom - gap - margin);
+    const spaceAbove = Math.max(0, rect.top - gap - margin);
+    const rowHeight = entry.variant === "default" ? 36 : 32;
+    const fallbackEstimate = Math.max(44, entry.options.length * rowHeight + 10);
+    const measuredContentHeight = typeof listbox.scrollHeight === "number" && listbox.scrollHeight > 0
+      ? listbox.scrollHeight + 2
+      : 0;
+    const estimatedHeight = Math.min(maxCap, Math.max(fallbackEstimate, measuredContentHeight));
+    const minComfort = Math.min(estimatedHeight, 152);
+    const openAbove = spaceBelow < minComfort && spaceAbove > spaceBelow;
+    const availableHeight = openAbove ? spaceAbove : spaceBelow;
+
+    if (availableHeight >= 44) {
+      const maxHeight = Math.min(maxCap, Math.floor(availableHeight));
+      style.maxHeight = `${maxHeight}px`;
+      if (openAbove) {
+        style.top = "auto";
+        style.bottom = `${Math.max(margin, Math.round(vh - rect.top + gap))}px`;
+        listbox.dataset.placement = "top";
+      } else {
+        style.bottom = "auto";
+        style.top = `${Math.max(margin, Math.round(rect.bottom + gap))}px`;
+        listbox.dataset.placement = "bottom";
+      }
     } else {
+      // 极矮视口上下皆不足以容纳单行选项时，收敛在视口安全边距内避免被 iframe 裁切。
+      const maxHeight = Math.max(44, Math.min(maxCap, Math.floor(vh - margin * 2)));
+      style.maxHeight = `${maxHeight}px`;
+      style.top = `${margin}px`;
       style.bottom = "auto";
-      style.top = `${Math.max(margin, Math.round(rect.bottom + gap))}px`;
-      listbox.dataset.placement = "bottom";
+      listbox.dataset.placement = openAbove ? "top" : "bottom";
     }
 
     const measuredWidth = typeof listbox.getBoundingClientRect === "function"
       ? Math.ceil(listbox.getBoundingClientRect().width) || minWidth
       : minWidth;
     let left = Math.round(rect.left);
-    if (entry.variant === "ghost" && left + measuredWidth > vw - margin && rect.right - measuredWidth >= margin) {
+    // 靠近视口右缘的任意下拉（语言选择、每日筛选等）优先与触发器右缘对齐，避免贴靠或越过滚动条。
+    if (left + measuredWidth > vw - margin && rect.right <= vw - margin && rect.right - measuredWidth >= margin) {
       left = Math.round(rect.right - measuredWidth);
     }
     if (left + measuredWidth > vw - margin) {
@@ -392,6 +442,7 @@ export function mountCustomSelects({
     entry.trigger.removeAttribute("aria-activedescendant");
     for (const node of entry.optionNodes) node.classList.remove("is-active");
     entry.activeIndex = -1;
+    suppressPointerHover = false;
     if (openEntry === entry) openEntry = null;
     if (repositionRaf !== null && typeof window?.cancelAnimationFrame === "function") {
       window.cancelAnimationFrame(repositionRaf);
@@ -408,13 +459,14 @@ export function mountCustomSelects({
     return close(openEntry, restoreFocus);
   }
 
-  function open(entry, initialIndex = null) {
+  function open(entry, initialIndex = null, {fromKeyboard = false} = {}) {
     if (!entry || disposed) return false;
     syncEntry(entry);
-    if (entry.trigger.disabled) return false;
+    if (entry.trigger.disabled || safeClosest(entry.trigger, "[hidden]")) return false;
     if (!entry.options.some(opt => !opt.disabled)) return false;
     if (openEntry && openEntry !== entry) close(openEntry, false);
 
+    suppressPointerHover = fromKeyboard;
     entry.open = true;
     openEntry = entry;
     if (entry.listbox.parentElement !== document.body) {
@@ -424,29 +476,34 @@ export function mountCustomSelects({
     entry.trigger.setAttribute("aria-expanded", "true");
     entry.trigger.setAttribute("aria-controls", entry.listbox.id);
     positionPopup(entry);
+    // 若触发器不可见或已滚出视口，positionPopup 会自动收起，此时必须中止避免写入残留活动态。
+    if (!entry.open) return false;
 
-    const selectedIndex = entry.options.findIndex(opt => opt.value === String(entry.select.value ?? "") && !opt.disabled);
+    const selectedIndex = resolveSelectedIndex(entry);
+    const validSelected = selectedIndex >= 0 && !entry.options[selectedIndex]?.disabled ? selectedIndex : -1;
     const targetIndex = initialIndex !== null && initialIndex >= 0 && !entry.options[initialIndex]?.disabled
       ? initialIndex
-      : selectedIndex >= 0
-        ? selectedIndex
+      : validSelected >= 0
+        ? validSelected
         : firstEnabledIndex(entry.options);
-    setActiveIndex(entry, targetIndex, {scroll: true});
+    setActiveIndex(entry, targetIndex, {scroll: true, fromKeyboard});
     return true;
   }
 
   function commitIndex(entry, index, {closeAfter = true, restoreFocus = true} = {}) {
     const opt = entry.options[index];
     if (!opt || opt.disabled) return false;
-    const changed = String(entry.select.value ?? "") !== opt.value;
+    const prevIndex = resolveSelectedIndex(entry);
+    const prevValue = String(entry.select.value ?? "");
+    const changed = prevValue !== opt.value || (typeof entry.select.selectedIndex === "number" && prevIndex !== index);
     if (changed) {
+      if (typeof entry.select.selectedIndex === "number") entry.select.selectedIndex = index;
       entry.select.value = opt.value;
-      syncSelectedState(entry);
-      emitChange(entry.select);
-    } else {
-      syncSelectedState(entry);
     }
+    syncSelectedState(entry);
+    // 对齐原生 <select> 时序：先关闭弹层并归还焦点，再触发 change，避免 onchange 内的同步引发多余重排或焦点竞争。
     if (closeAfter) close(entry, restoreFocus);
+    if (changed) emitChange(entry.select);
     return changed;
   }
 
@@ -466,7 +523,9 @@ export function mountCustomSelects({
 
   function handleTypeahead(entry, key) {
     const prevBuffer = typeaheadBuffer;
-    const repeatedSingle = prevBuffer.length === 1 && prevBuffer.toLowerCase() === key.toLowerCase();
+    const isSpace = key === " ";
+    if (isSpace && !prevBuffer) return false;
+    const repeatedSingle = !isSpace && prevBuffer.length === 1 && prevBuffer.toLowerCase() === key.toLowerCase();
     typeaheadBuffer = repeatedSingle ? key : prevBuffer + key;
     clearTimeout(typeaheadTimer);
     typeaheadTimer = setTimeout(() => {
@@ -476,19 +535,23 @@ export function mountCustomSelects({
 
     const currentIndex = entry.open
       ? entry.activeIndex
-      : entry.options.findIndex(opt => opt.value === String(entry.select.value ?? ""));
+      : resolveSelectedIndex(entry);
     const startFrom = repeatedSingle || typeaheadBuffer.length === 1
       ? (currentIndex >= 0 ? (currentIndex + 1) % entry.options.length : 0)
       : Math.max(0, currentIndex);
 
     let match = findTypeaheadMatch(entry, typeaheadBuffer, startFrom);
     if (match < 0 && typeaheadBuffer.length > 1) {
-      typeaheadBuffer = key;
-      match = findTypeaheadMatch(entry, key, currentIndex >= 0 ? (currentIndex + 1) % entry.options.length : 0);
+      if (!isSpace) {
+        typeaheadBuffer = key;
+        match = findTypeaheadMatch(entry, key, currentIndex >= 0 ? (currentIndex + 1) % entry.options.length : 0);
+      } else {
+        typeaheadBuffer = prevBuffer;
+      }
     }
     if (match < 0) return false;
     if (entry.open) {
-      setActiveIndex(entry, match, {scroll: true});
+      setActiveIndex(entry, match, {scroll: true, fromKeyboard: true});
     } else {
       commitIndex(entry, match, {closeAfter: false, restoreFocus: false});
     }
@@ -497,19 +560,27 @@ export function mountCustomSelects({
 
   function handleTriggerKeyDown(entry, event) {
     if (entry.trigger.disabled || disposed) return;
+    if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
     const key = event.key;
-    const isPrintable = typeof key === "string" && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+    const hasCtrlOrMeta = Boolean(event.ctrlKey || event.metaKey);
+    const isPrintable = typeof key === "string" && key.length === 1 && !hasCtrlOrMeta && !event.altKey;
 
     if (!entry.open) {
-      if (key === "ArrowDown" || key === "ArrowUp" || key === "Enter" || key === " ") {
+      if (hasCtrlOrMeta) return;
+      if (
+        key === "ArrowDown"
+        || (!event.altKey && (key === "ArrowUp" || key === "Enter" || key === " "))
+      ) {
         event.preventDefault();
-        open(entry);
-      } else if (key === "Home") {
+        open(entry, null, {fromKeyboard: true});
+      } else if (!event.altKey && key === "Home") {
         event.preventDefault();
-        open(entry, firstEnabledIndex(entry.options));
-      } else if (key === "End") {
+        syncEntry(entry);
+        open(entry, firstEnabledIndex(entry.options), {fromKeyboard: true});
+      } else if (!event.altKey && key === "End") {
         event.preventDefault();
-        open(entry, lastEnabledIndex(entry.options));
+        syncEntry(entry);
+        open(entry, lastEnabledIndex(entry.options), {fromKeyboard: true});
       } else if (isPrintable && key !== " ") {
         syncEntry(entry);
         if (handleTypeahead(entry, key)) event.preventDefault();
@@ -522,30 +593,33 @@ export function mountCustomSelects({
       event.stopPropagation?.();
       clearTypeahead();
       close(entry, true);
+    } else if (hasCtrlOrMeta) {
+      return;
     } else if (key === "ArrowDown") {
       event.preventDefault();
       const next = entry.activeIndex < 0
         ? firstEnabledIndex(entry.options)
         : findNextEnabled(entry.options, entry.activeIndex + 1, 1);
-      if (next >= 0) setActiveIndex(entry, next, {scroll: true});
+      if (next >= 0) setActiveIndex(entry, next, {scroll: true, fromKeyboard: true});
     } else if (key === "ArrowUp") {
       event.preventDefault();
       if (event.altKey) {
+        clearTypeahead();
         close(entry, true);
         return;
       }
       const prev = entry.activeIndex < 0
         ? lastEnabledIndex(entry.options)
         : findNextEnabled(entry.options, entry.activeIndex - 1, -1);
-      if (prev >= 0) setActiveIndex(entry, prev, {scroll: true});
+      if (prev >= 0) setActiveIndex(entry, prev, {scroll: true, fromKeyboard: true});
     } else if (key === "Home") {
       event.preventDefault();
       const first = firstEnabledIndex(entry.options);
-      if (first >= 0) setActiveIndex(entry, first, {scroll: true});
+      if (first >= 0) setActiveIndex(entry, first, {scroll: true, fromKeyboard: true});
     } else if (key === "End") {
       event.preventDefault();
       const last = lastEnabledIndex(entry.options);
-      if (last >= 0) setActiveIndex(entry, last, {scroll: true});
+      if (last >= 0) setActiveIndex(entry, last, {scroll: true, fromKeyboard: true});
     } else if (key === "PageDown") {
       event.preventDefault();
       const base = entry.activeIndex >= 0 ? entry.activeIndex : 0;
@@ -553,7 +627,7 @@ export function mountCustomSelects({
       const next = findNextEnabled(entry.options, target, 1) >= 0
         ? findNextEnabled(entry.options, target, 1)
         : lastEnabledIndex(entry.options);
-      if (next >= 0) setActiveIndex(entry, next, {scroll: true});
+      if (next >= 0) setActiveIndex(entry, next, {scroll: true, fromKeyboard: true});
     } else if (key === "PageUp") {
       event.preventDefault();
       const base = entry.activeIndex >= 0 ? entry.activeIndex : 0;
@@ -561,7 +635,7 @@ export function mountCustomSelects({
       const prev = findNextEnabled(entry.options, target, -1) >= 0
         ? findNextEnabled(entry.options, target, -1)
         : firstEnabledIndex(entry.options);
-      if (prev >= 0) setActiveIndex(entry, prev, {scroll: true});
+      if (prev >= 0) setActiveIndex(entry, prev, {scroll: true, fromKeyboard: true});
     } else if (key === "Enter" || (key === " " && !typeaheadBuffer)) {
       event.preventDefault();
       clearTypeahead();
@@ -569,8 +643,14 @@ export function mountCustomSelects({
       else close(entry, true);
     } else if (key === "Tab") {
       clearTypeahead();
+      // 若焦点此前因拖动滚动条停留在 listbox，先同步归还触发器以保持模态框与页面正常 Tab 顺序。
+      if (document.activeElement && containsNode(entry.listbox, document.activeElement)) {
+        entry.trigger.focus?.({preventScroll: true});
+      }
       close(entry, false);
     } else if (isPrintable) {
+      // Typeahead 进行中按下空格一律阻止默认行为，避免释放空格误触发按钮 click 关闭弹层。
+      if (key === " ") event.preventDefault();
       if (handleTypeahead(entry, key)) event.preventDefault();
     }
   }
@@ -590,12 +670,13 @@ export function mountCustomSelects({
     trigger.setAttribute("aria-haspopup", "listbox");
     trigger.setAttribute("aria-expanded", "false");
 
+    const escapedId = String(id).replace(/["\\]/g, "\\$&");
     const labelEl = typeof document.querySelector === "function"
-      ? document.querySelector(`label[for="${id}"]`)
+      ? document.querySelector(`label[for="${escapedId}"]`)
       : null;
     let a11yLabelEl = null;
     if (!labelEl) {
-      a11yLabelEl = el("span", "visually-hidden");
+      a11yLabelEl = el("span", "custom-select-sr-only");
       a11yLabelEl.id = `${id}-a11y-label`;
       trigger.append(a11yLabelEl);
     }
@@ -649,6 +730,15 @@ export function mountCustomSelects({
       else open(entry);
     });
     trigger.addEventListener("keydown", event => handleTriggerKeyDown(entry, event));
+    // 滚动条拖动或点击弹层空白会将焦点转入 listbox，转发按键并在释放后归还触发器焦点以维持完整键盘导航。
+    listbox.addEventListener("keydown", event => handleTriggerKeyDown(entry, event));
+    const restoreTriggerFocus = event => {
+      if (event?.target === entry.listbox && entry.open && !entry.trigger.disabled) {
+        entry.trigger.focus?.({preventScroll: true});
+      }
+    };
+    listbox.addEventListener("pointerup", restoreTriggerFocus);
+    listbox.addEventListener("click", restoreTriggerFocus);
 
     if (labelEl) {
       entry.onLabelClick = event => {
@@ -682,7 +772,6 @@ export function mountCustomSelects({
     if (!openEntry) return;
     const target = event.target;
     if (containsNode(openEntry.trigger, target) || containsNode(openEntry.listbox, target)) return;
-    if (openEntry.labelEl && containsNode(openEntry.labelEl, target)) return;
     close(openEntry, false);
   }
 
@@ -726,11 +815,13 @@ export function mountCustomSelects({
     if (select) enhanceSelect(id, select);
   }
 
-  document.addEventListener("pointerdown", onDocumentPointerDown);
+  document.addEventListener("pointerdown", onDocumentPointerDown, true);
   document.addEventListener("focusin", onDocumentFocusIn);
   document.addEventListener("scroll", onAnyScroll, true);
   window.addEventListener("resize", onWindowResize);
   window.addEventListener("blur", onWindowBlur);
+  window.visualViewport?.addEventListener?.("resize", onWindowResize);
+  window.visualViewport?.addEventListener?.("scroll", onWindowResize);
 
   return {
     sync,
@@ -755,11 +846,13 @@ export function mountCustomSelects({
       if (disposed) return;
       disposed = true;
       closeAll(false);
-      document.removeEventListener("pointerdown", onDocumentPointerDown);
+      document.removeEventListener("pointerdown", onDocumentPointerDown, true);
       document.removeEventListener("focusin", onDocumentFocusIn);
       document.removeEventListener("scroll", onAnyScroll, true);
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("blur", onWindowBlur);
+      window.visualViewport?.removeEventListener?.("resize", onWindowResize);
+      window.visualViewport?.removeEventListener?.("scroll", onWindowResize);
       for (const entry of entries.values()) {
         entry.observer?.disconnect?.();
         entry.select.removeEventListener("change", entry.onSelectChange);
