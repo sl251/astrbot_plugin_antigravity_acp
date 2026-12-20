@@ -320,6 +320,7 @@ class Runtime:
             self.resume_root, max_slots=max(settings.max_sessions * 4, MAX_PERSISTED_PER_INSTANCE_FLOOR),
         )
         self._active_resume_slots: set[str] = self.resume_store.active_slots
+        self._last_checkpoint_wall: dict[str, float] = {}
         self.auth_generation = 0
         self.resume_disabled_due_to_auth_error = False
         self._maintenance = None
@@ -415,6 +416,7 @@ class Runtime:
 
     def invalidate_auth(self, *, wait_for=None):
         self.auth_generation += 1
+        self._last_checkpoint_wall.clear()
         self.invalidate_model_cache()
         for session in [*self.sessions.values(), *(s for s, _ in self.retiring.values())]:
             session.clear_checkpoint()
@@ -518,6 +520,11 @@ class Runtime:
         )
         return PersistedSessionRecord.from_dict(record.to_dict())
 
+    def last_checkpoint_wall(self, key: str | None) -> float:
+        if not key:
+            return 0.0
+        return self._last_checkpoint_wall.get(_resume_key(key), 0.0)
+
     def checkpoint_resumable(self, session, key, provider_id) -> None:
         session.clear_checkpoint()
         if (not self.resume_enabled or not session.persistable or session.temporary or session.retire_on_release
@@ -535,6 +542,11 @@ class Runtime:
             session.resume_pending_record = record
             session.resume_clean = True
             session.resume_created_at = record.created_at
+            prev = self._last_checkpoint_wall.pop(record.session_key, 0.0)
+            self._last_checkpoint_wall[record.session_key] = max(prev, record.updated_at)
+            limit = max(64, self.settings.max_sessions * 4)
+            while len(self._last_checkpoint_wall) > limit:
+                del self._last_checkpoint_wall[next(iter(self._last_checkpoint_wall))]
 
     @contextmanager
     def waiting(self):

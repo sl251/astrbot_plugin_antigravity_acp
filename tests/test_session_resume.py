@@ -1589,9 +1589,10 @@ finally:
         entry = json.loads(path.read_text(encoding="utf-8"))["config"]["experimental_session_resume"]
         text = (entry["description"] + " " + entry["hint"]).lower()
         self.assertNotRegex(text, "[一-鿿]")
-        for phrase in ("experimental", "off by default", "24 hours", "credential-free",
-                       "isolated", "automatically invalidates", "cannot detect", "agy login",
-                       "reload", "automatically remove"):
+        for phrase in ("experimental", "off by default", "single-user, single-account",
+                       "metadata and hashes only", "isolated", "24 hours",
+                       "invalidates", "agy login", "unsupported",
+                       "reload", "remove saved traces"):
             self.assertIn(phrase, text)
 
     async def test_tool_queue_waits_for_done_delivery(self):
@@ -1705,6 +1706,104 @@ finally:
         self.assertEqual(stored.slot_id, slot_b)
         self.assertTrue(home_b.exists())
         self.assertFalse(home_a.exists())
+
+    async def test_queued_turn_after_pool_eviction_does_not_hit_stale_watermark(self):
+        # 第一轮持锁期间第二轮进入排队，随后第一轮完成并经 pool_evicted 落盘；
+        # 第二轮获得租约后即使因墓碑跳过 try_resume 也不应误触更新绑定冲突。
+        from agy_provider import sessions as agy_sessions
+
+        runtime = self.runtime(max_sessions=1, max_concurrent=1)
+        await runtime.initialize_resume()
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        original_events = agy_sessions.tool_events
+        turn_calls = 0
+
+        async def gated_events(client, prompt, broker):
+            nonlocal turn_calls
+            turn_calls += 1
+            if turn_calls == 1:
+                first_entered.set()
+                await release_first.wait()
+            async for ev in original_events(client, prompt, broker):
+                yield ev
+
+        evicted_slot = None
+        evicted_home = None
+        observed_before_delete = []
+        original_delete = runtime.resume_store.delete
+
+        def spy_delete(session_key, *args, **kwargs):
+            if kwargs.get("require_revoked"):
+                observed_before_delete.append(runtime.resume_store.get(session_key))
+            return original_delete(session_key, *args, **kwargs)
+
+        with (patch.object(agy_sessions, "tool_events", gated_events),
+              patch.object(runtime.resume_store, "delete", side_effect=spy_delete)):
+            first_task = asyncio.create_task(self.turn(runtime, request(), key=KEY))
+            await asyncio.wait_for(first_entered.wait(), 5)
+
+            # 第二轮早于第一轮落盘即进入排队，并在拿到租约前遭遇同池淘汰与墓碑。
+            queued_task = asyncio.create_task(self.turn(runtime, request(), key=KEY))
+            for _ in range(50):
+                if runtime.callers >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertGreaterEqual(runtime.callers, 1)
+
+            original_release = runtime._release
+            evicted_once = False
+
+            async def release_then_evict(k, sess, temp):
+                nonlocal evicted_once, evicted_slot, evicted_home
+                if not evicted_once and k == KEY and sess.resume_pending_record is not None:
+                    evicted_once = True
+                    # 模拟比第二轮入队时间更晚（甚至同秒微增）的落盘时间戳。
+                    later = time.time() + 0.05
+                    sess.resume_pending_record = replace(
+                        sess.resume_pending_record,
+                        updated_at=later,
+                        expires_at=later + RESUME_TTL_SECONDS,
+                    )
+                    runtime._last_checkpoint_wall[sess.resume_pending_record.session_key] = later
+                    evicted_slot = sess.resume_pending_record.slot_id
+                    evicted_home = sess.home
+                    async with runtime.pool:
+                        sess.busy = False
+                        runtime._retire(k, sess, "pool_evicted")
+                        # 写入墓碑以强制第二轮跳过 try_resume，直接走发包前 strict discard。
+                        runtime.telemetry.record_eviction(k, "manual_rebuild")
+                await original_release(k, sess, temp)
+
+            with patch.object(runtime, "_release", side_effect=release_then_evict):
+                release_first.set()
+                await asyncio.wait_for(first_task, 10)
+                second = await asyncio.wait_for(queued_task, 10)
+
+        self.assertIsNotNone(evicted_slot)
+        self.assertTrue(any(rec and rec.slot_id == evicted_slot for rec in observed_before_delete))
+        self.assertEqual(second.turn_counter, 1)
+        self.assertIsNone(runtime.resume_store.get(KEY))
+        self.assertIsNotNone(evicted_home)
+        self.assertFalse(evicted_home.exists())
+
+        # 若在拿到租约后、发包前由外部写入更晚的冲突记录，仍必须 fail-closed 阻断发包。
+        external_rt = self.runtime()
+        ext_sess = await self.turn(external_rt, request(), key=KEY)
+        future_ts = time.time() + 30.0
+        ext_sess.resume_pending_record = replace(
+            ext_sess.resume_pending_record,
+            updated_at=future_ts,
+            expires_at=future_ts + RESUME_TTL_SECONDS,
+        )
+        await external_rt.close()
+        prompt_count_before = len(self.events("prompt"))
+        with self.assertRaises(AgyError) as caught:
+            await self.turn(runtime, request(self.history), key=KEY)
+        self.assertEqual(caught.exception.code, "CLOSED")
+        self.assertTrue(caught.exception.no_retry)
+        self.assertEqual(len(self.events("prompt")), prompt_count_before)
+        await runtime.close()
 
     def test_index_byte_budget_evicts_lru_and_rejects_oversized_write(self):
         store = ResumeStore(self.root / "budget", max_slots=16)

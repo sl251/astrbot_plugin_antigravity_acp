@@ -546,7 +546,6 @@ async def run_stream_turn(
     queue_deadline: float | None = None,
 ) -> AsyncIterator[Event]:
     """在租约内执行一轮，按原有边界关闭事件源和结算取消。"""
-    turn_started_wall = time.time()
     if callable(hooks):
         hooks = hooks()
     temporary = key is None
@@ -573,6 +572,8 @@ async def run_stream_turn(
     )
 
     async with runtime.lease(key or uuid.uuid4().hex, temporary, deadline=queue_deadline) as session:
+        last_wall = getattr(runtime, "last_checkpoint_wall", None)
+        turn_started_wall = max(time.time(), last_wall(state.key)) if callable(last_wall) else time.time()
         session.persistable = state.persistable
         validate_recovery_gate(runtime, session, state, hooks)
         local_meter.bind_session(session)
