@@ -411,7 +411,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
             "agy_provider.sessions.launch_args", return_value=[sys.executable, str(FIXTURE), "echo"],
         ))
 
-    async def test_retired_resume_option_cannot_reopen_or_modify_old_profiles(self):
+    async def test_default_disabled_resume_does_not_reopen_or_modify_old_profiles(self):
         self.use_echo_cli()
         root = self.root / "instance"
         legacy = root / "resume"
@@ -419,11 +419,14 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         slot.mkdir(parents=True)
         index = legacy / "index-v1.json"
         index.write_bytes(b"stale")
-        settings = Settings.from_dict({"auth_bridge": False, "experimental_session_resume": True})
+        settings = Settings.from_dict({"auth_bridge": False})
+        self.assertFalse(settings.experimental_session_resume)
         first = Runtime(settings, root)
         second = Runtime(settings, root)
         self.addAsyncCleanup(first.close)
         self.addAsyncCleanup(second.close)
+        await first.initialize_resume()
+        self.assertFalse(legacy.exists())
         await self._run_turn(first, normalize([], "first", None, [], 1024))
         old = first.sessions["sess-1"].home
         history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply:1"}]
@@ -436,10 +439,10 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(new.exists())
         await second.close()
         self.assertFalse(new.exists())
-        self.assertEqual(index.read_bytes(), b"stale")
-        self.assertTrue(slot.is_dir())
+        self.assertFalse(legacy.exists())
         events = _read_cli_log(self.log_path)
         self.assertEqual(sum(e["event"] == "new" for e in events), 2)
+        self.assertEqual(sum(e["event"] == "resume" for e in events), 0)
         prompts = [e for e in events if e["event"] == "prompt"]
         self.assertEqual(len(prompts), 2)
         self.assertIn("first", "".join(prompts[1]["texts"]))

@@ -38,7 +38,7 @@
 - **历史图片预算** 从 v0.14.0 开始支持有界回放。v0.15.0 的复用和重建已在 Linux 容器验证。原生 Windows 缺少安全读取本地路径所需的文件接口，设置 `media_roots` 也无法启用。见[实机验收](testing.md#v0150-长对话与会话诊断验收)。
 - **4.30 其余实机边界**。正式版 `b6dfe22` 与 beta.2 `6ee16ac` 的 manager 文件相同；正式版 runner `step()` 优先读取 `LLMResponse.context_token_usage`，工具图片回填增加 `tool_result_index` 和 `_turn_continuation`。2026-12-02 已完成官方 4.30.0 镜像 staging 冒烟与 `shanghai` 生产升级实机验收（插件 0.10.0 加载、host_compat、CLI 检测与消息发送），宿主范围放宽到 `>=4.29.4,<4.31`。真实 iframe 完整交互矩阵、QQ 端到端工具链、长期高并发与生产延迟分布仍待对应实机证据。
 - **v0.12.0 子进程环境**。`shanghai` 的 Linux 生产容器通过真实 webchat 冒烟。Windows 矩阵与 macOS 合成测试覆盖环境映射。macOS 启动器可自行生成默认 CF 用户编码，测试核对插件传入的值。Windows 的 Job Object、`taskkill` 与 macOS 钥匙串仍待实机验收。见[v0.12.0 验收](testing.md#v0120-cli-子进程环境隔离验收)。
-- **AGY 1.6.1 与账号隔离（#123）**。官方 [登录说明](https://antigravity.google/docs/install/?tab=cli) 约定 `login --status` 的登录状态退出码。实测输出可能含邮箱，属于敏感信息，也没有把账号与某次 ACP 连接及其轨迹绑定。未找到非敏感且可验证的归属证明，因此撤回跨重启恢复。插件不调用该命令识别账号。未针对 1.6.1 做 #41 专项探针，`builtin_read_file` 验证版本仍限 1.5.17、1.5.18、1.6.0。[历史证据与当前边界](testing.md#agy-161-协议与跨重启恢复验收123)
+- **AGY 1.6.1 与默认关闭的实验性跨重启恢复（#123）**。`experimental_session_resume` 默认关闭，仅面向受信任的单用户、单账号部署模型：插件内登录切换会自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并清理 `resume/`；在插件外部手动执行 `agy login` 换号属于不受支持的操作（官方文档仅约定 `login --status` 登录态退出码，输出含邮箱且无法证明轨迹归属，插件不读取 OAuth 凭据也不调用该命令识别账号）。发包前若检查点撤销失败则直接 fail-closed 阻断发送，防止过期恢复或重放。未针对 1.6.1 做 #41 专项探针，`builtin_read_file` 验证版本仍限 1.5.17、1.5.18、1.6.0。[验收与实测边界](testing.md#agy-161-协议与跨重启恢复验收123)
 - 新版可能让旧补丁不再触发；应先用诊断或测试记录命中率与真实模板，再逐项退役，不要一次性全删。
 
 见[无工具收尾与超时恢复](architecture.md#无工具收尾与超时恢复)和[故障定位索引](troubleshooting.md#故障定位索引)。

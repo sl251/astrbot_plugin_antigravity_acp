@@ -12,6 +12,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
+from .auth import bridge_auth
 from .builtin_tools import BuiltinDenied, is_known_builtin, supports_read
 from .config import Settings
 from .errors import AgyError, classified_error
@@ -29,6 +30,7 @@ from .models import catalog, select
 from .paths import remove_tree_robust, windows_long_path
 from .process import (
     LaunchInfo,
+    _guardrails,
     _join_owned,
     allocate_home,
     cli_changed,
@@ -43,9 +45,31 @@ from .session_policy import (
     _UNSET,
     _UPSTREAM_CAPACITY_NOTICE_RE,
     classify_rebuild,
+    check_persisted_reuse,
     compare_history,
     decide_reuse,
+    match_persisted_binding,
     strip_upstream_capacity_notices,
+)
+from .session_resume import (
+    MAX_HOST_EXPECTED_HASHES,
+    MAX_PERSISTED_PER_INSTANCE_FLOOR,
+    RESUME_SCHEMA_VERSION,
+    RESUME_TTL_SECONDS,
+    PersistedSessionRecord,
+    ResumeStore,
+    SlotLease,
+    current_epoch,
+    ensure_strict_settings,
+    file_sha256,
+    is_epoch_rotation_pending,
+    is_resume_disabled_for_data_root,
+    is_safe_session_id,
+    is_sha256_hex,
+    pending_epoch_rotations,
+    policy_fingerprint,
+    scrub_auth_file,
+    verify_persisted_home,
 )
 from .telemetry import TelemetryTracker, TurnMeter
 from .tools import ToolBroker, ToolSnapshot, result_text_bytes
@@ -86,6 +110,88 @@ class Session:
     generation: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
     last_turn: dict | None = None
     settling_meter: TurnMeter | None = field(default=None, repr=False, compare=False)
+    persisted_slot_id: str | None = None
+    resume_clean: bool = False
+    resume_pending_record: PersistedSessionRecord | None = field(default=None, repr=False)
+    persist_on_close: bool = False
+    agents_md_hash: str = ""
+    cli_version: str = ""
+    tier_id: str | None = None
+    read_allowed: bool = False
+    search_allowed: bool = False
+    has_mcp: bool = False
+    resume_key: str | None = None
+    resume_epoch: str | None = None
+    resume_created_at: float | None = None
+    _resume_store: ResumeStore | None = field(default=None, repr=False)
+    _auth_data_root: Path | None = field(default=None, repr=False)
+    slot_lease: SlotLease | None = field(default=None, repr=False)
+    auth_generation: int = 0
+    persistable: bool = True
+    last_discard_wall: float = 0.0
+
+    def clear_checkpoint(self):
+        self.resume_clean = self.persist_on_close = False
+        self.resume_pending_record = None
+
+    def _save_home(self, record):
+        store, home = self._resume_store, self.home
+        scrub_auth_file(home)
+        if (record.expires_at <= time.time()
+                or current_epoch(self._auth_data_root) != record.auth_epoch
+                or verify_persisted_home(store.root, record.slot_id) != home
+                or file_sha256(home / "workspace" / "AGENTS.md") != record.agents_md_hash
+                or not self.persist_on_close or self.resume_pending_record is not record
+                or is_epoch_rotation_pending(self._auth_data_root)
+                or is_resume_disabled_for_data_root(self._auth_data_root)):
+            return False
+        store.save(record, protected_slots=store.active_slots)
+        return True
+
+    def _destroy_home(self, record, *, slot_id=None, resume_key=None):
+        # 即使索引不可访问也优先销毁目录，删除绑定时只处理当前租约。
+        try:
+            remove_tree_robust(self.home, strict=True)
+        finally:
+            if record:
+                slot_id = slot_id or record.slot_id
+                resume_key = resume_key or record.session_key
+            if self._resume_store and resume_key and slot_id:
+                try:
+                    self._resume_store.delete(
+                        resume_key, slot_id=slot_id, delete_dir=False,
+                        owner=self.slot_lease,
+                    )
+                except (OSError, ValueError):
+                    logger.warning("AGY 恢复索引撤销失败，已放弃恢复。")
+
+    async def _release_home(self):
+        slot_id = self.persisted_slot_id
+        resume_key = self.resume_key
+        record = self.resume_pending_record
+        saved = False
+        try:
+            try:
+                if self._resume_store and self.persisted_slot_id and self.persist_on_close and record:
+                    saved = await _run_disk(self._save_home, record)
+            except Exception:
+                logger.warning("AGY 隔离会话清理或保存失败，已放弃恢复。")
+            finally:
+                # 保存期间登录切换也可撤销记录。
+                if not saved or not self.persist_on_close or self.resume_pending_record is not record:
+                    self.clear_checkpoint()
+                    await _run_disk(
+                        self._destroy_home, record, slot_id=slot_id, resume_key=resume_key,
+                    )
+        finally:
+            if self.slot_lease:
+                await _run_disk(self.slot_lease.release)
+                self.slot_lease = None
+        self.persisted_slot_id = self.resume_key = self.resume_epoch = None
+        self.resume_created_at = None
+        self.last_discard_wall = 0.0
+        self._resume_store = self._auth_data_root = None
+        self.home = None
 
     @property
     def expected(self) -> list[str]:
@@ -117,19 +223,36 @@ class Session:
     async def _cleanup(self) -> None:
         self.settling_meter = None
         self.last_turn = None
+        closed = False
         try:
             try:
-                if self.broker:
-                    await self.broker.close()
-                    self.broker = None
+                if (self.persist_on_close and self.resume_pending_record and self.home
+                        and self.persisted_slot_id and self.client):
+                    try:
+                        if await self.client.close_session() == "failed":
+                            self.clear_checkpoint()
+                    except Exception:
+                        self.clear_checkpoint()
+                        logger.warning("AGY 会话关闭请求失败，已放弃恢复。")
             finally:
-                if self.client:
-                    await self.client.close()
-                    self.client = None
+                try:
+                    if self.broker:
+                        await self.broker.close()
+                        self.broker = None
+                finally:
+                    if self.client:
+                        await self.client.close()
+                        self.client = None
+            closed = True
         finally:
+            if not closed:
+                self.clear_checkpoint()
             if self.home and self.client is None:
-                await asyncio.to_thread(remove_tree_robust, self.home, strict=True)
-                self.home = None
+                await self._release_home()
+            self.clear_checkpoint()
+            self.agents_md_hash = self.cli_version = ""
+            self.tier_id = None
+            self.read_allowed = self.search_allowed = self.has_mcp = False
             self.host_expected.clear()
             self.sent_window = None
             self.system_hash = ""
@@ -147,12 +270,60 @@ class Session:
 BACKGROUND_RUNTIMES = set()
 
 
+async def _run_disk(fn, *args, **kwargs):
+    return await _join_owned(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
+
+
+def _preserves_error(exc: BaseException | None) -> bool:
+    return exc is not None and (
+        not isinstance(exc, Exception)
+        or (
+            isinstance(exc, AgyError)
+            and (
+                exc.code in {"AUTH", "POLICY", "REGION", "CLI_CHANGED", "CLOSED"}
+                or exc.no_retry
+                or exc.no_fallback
+            )
+        )
+    )
+
+
+def _resume_key(key):
+    # 宿主入口已传入摘要，独立调用方传入的其他键也必须脱敏。
+    return key if is_sha256_hex(key) else digest(key)
+
+
+def _policy(settings, allow_builtins, has_mcp, read_allowed, search_allowed):
+    guardrails = _guardrails(
+        mcp_tools=has_mcp or read_allowed or search_allowed,
+        read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+    )
+    return policy_fingerprint(
+        settings, allow_builtins=allow_builtins, read_allowed=read_allowed,
+        search_allowed=search_allowed, has_mcp=has_mcp, guardrails_hash=digest(guardrails),
+    )
+
+
 class Runtime:
-    def __init__(self, settings: Settings, root: Path, *, clock=time.monotonic):
+    def __init__(
+        self, settings: Settings, root: Path, *, clock=time.monotonic,
+        instance_identity: str | None = None, data_root: Path | None = None,
+    ):
         self.settings = settings
         self.clock = clock
         self.admin_secret = secrets.token_bytes(32)
         self.root = windows_long_path(root / ("runtime-" + uuid.uuid4().hex))
+        self.instance_identity = instance_identity if isinstance(instance_identity, str) and instance_identity else None
+        self.auth_data_root = windows_long_path(data_root) if data_root is not None else None
+        self.resume_root = windows_long_path(root / "resume")
+        self.resume_store = ResumeStore(
+            self.resume_root, max_slots=max(settings.max_sessions * 4, MAX_PERSISTED_PER_INSTANCE_FLOOR),
+        )
+        self._active_resume_slots: set[str] = self.resume_store.active_slots
+        self.auth_generation = 0
+        self.resume_disabled_due_to_auth_error = False
+        self._maintenance = None
+        self._resume_initialized = False
         self.sessions: dict[str, Session] = {}
         self.pool = asyncio.Condition()
         self.retiring: dict[str, tuple[Session, asyncio.Task]] = {}
@@ -186,6 +357,184 @@ class Runtime:
             emit_line=lambda line: logger.info(line),
         )
         self.failure_guard = FailureGuard(clock=clock)
+
+    @property
+    def resume_enabled(self) -> bool:
+        return bool(self.settings.experimental_session_resume and self.instance_identity
+                    and self.auth_data_root is not None and not self.resume_disabled_due_to_auth_error
+                    and not is_epoch_rotation_pending(self.auth_data_root)
+                    and not is_resume_disabled_for_data_root(self.auth_data_root))
+
+    async def _run_disk(self, fn, *args, **kwargs):
+        return await _run_disk(fn, *args, **kwargs)
+
+    async def _maintain_resume(self, purge):
+        action = self.resume_store.purge_all if purge else self.resume_store.prune_expired
+        try:
+            await self._run_disk(action, active_slots=self._active_resume_slots)
+        except (OSError, ValueError):
+            logger.warning("AGY 恢复目录维护失败，将继续清理活跃会话。")
+
+    @staticmethod
+    async def _wait_rotation(task) -> bool:
+        if (hasattr(task, "get_loop") and task.get_loop() is asyncio.get_running_loop()
+                and not task.done()):
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                # 登录服务已记录轮换失败，并按数据目录停用恢复。
+                pass
+            return True
+        return False
+
+    async def initialize_resume(self):
+        """在宿主初始化或首次使用时清理旧槽位，等待登录失效任务完成。"""
+        while True:
+            if self.auth_data_root is not None:
+                waited = False
+                for rotation in pending_epoch_rotations(self.auth_data_root):
+                    waited |= await self._wait_rotation(rotation)
+                if waited:
+                    continue
+            if not self._resume_initialized:
+                self._resume_initialized = True
+                self._maintenance = asyncio.create_task(
+                    self._maintain_resume(not self.settings.experimental_session_resume)
+                )
+            task = self._maintenance
+            if task is None:
+                return
+            await asyncio.shield(task)
+            if task is self._maintenance:
+                self._maintenance = None
+
+    def disable_resume_for_process(self):
+        self.resume_disabled_due_to_auth_error = True
+        for session in [*self.sessions.values(), *(s for s, _ in self.retiring.values())]:
+            session.clear_checkpoint()
+
+    def invalidate_auth(self, *, wait_for=None):
+        self.auth_generation += 1
+        self.invalidate_model_cache()
+        for session in [*self.sessions.values(), *(s for s, _ in self.retiring.values())]:
+            session.clear_checkpoint()
+            session.retire_on_release = True
+            if session.client:
+                session.client.reusable = False
+                session.client.invalidate_auth()
+        for key, session in list(self.sessions.items()):
+            if not session.busy:
+                self._retire(key, session, None if self.stopped else "auth_changed")
+
+        previous = self._maintenance
+        retiring = [task for _, task in self.retiring.values()]
+
+        async def purge():
+            if wait_for is not None:
+                await self._wait_rotation(wait_for)
+            if previous:
+                await previous
+            if retiring:
+                await asyncio.gather(*retiring, return_exceptions=True)
+            await self._maintain_resume(True)
+
+        self._resume_initialized = True
+        self._maintenance = asyncio.create_task(purge())
+
+    def can_try_resume(self, key, tombstone) -> bool:
+        return self.resume_enabled and bool(key) and not tombstone
+
+    def mark_resume_dirty(self, session: Session, key: str | None) -> None:
+        session.clear_checkpoint()
+        if self.resume_enabled and key:
+            session.resume_key = _resume_key(key)
+
+    async def discard_persisted(
+        self, key: str | None, *, session: Session | None = None,
+        slot_id: str | None = None, max_updated_at: float | None = None,
+        strict: bool = False,
+    ) -> None:
+        if session:
+            session.clear_checkpoint()
+        if self.resume_enabled and key:
+            try:
+                await self._run_disk(
+                    self.resume_store.delete, _resume_key(key),
+                    slot_id=slot_id, max_updated_at=max_updated_at,
+                    require_revoked=strict,
+                )
+            except (OSError, ValueError):
+                if strict:
+                    if session:
+                        session.retire_on_release = True
+                        if session.client:
+                            session.client.reusable = False
+                    logger.warning("AGY 恢复检查点撤销失败，已中止本轮发送。")
+                    raise AgyError(
+                        "CLOSED",
+                        "AGY 恢复检查点撤销失败，已中止发送以避免恢复过期状态。",
+                        no_retry=True,
+                    ) from None
+                logger.warning("AGY 恢复索引失效失败，已清除内存检查点。")
+            else:
+                if strict and session and max_updated_at is not None:
+                    session.last_discard_wall = max(session.last_discard_wall, float(max_updated_at))
+
+    def build_resume_record(self, session, key, provider_id) -> PersistedSessionRecord | None:
+        if (not self.resume_enabled or not key or not session.persisted_slot_id
+                or not session.client or not is_safe_session_id(getattr(session.client, "session_id", None))
+                or not session.cli_identity or not session.agents_md_hash
+                or not 1 <= len(session.host_expected) <= MAX_HOST_EXPECTED_HASHES):
+            return None
+        # 关闭时在工作线程重新核对磁盘代次。
+        epoch = session.resume_epoch
+        if not epoch or session.auth_generation != self.auth_generation:
+            return None
+        window = session.sent_window or SentWindow()
+        if len(window.hashes) > MAX_HOST_EXPECTED_HASHES:
+            return None
+        now = time.time()
+        updated_at = max(now, session.last_discard_wall + 1e-3) if session.last_discard_wall else now
+        created_at = min(session.resume_created_at or updated_at, updated_at)
+        record = PersistedSessionRecord(
+            schema_version=RESUME_SCHEMA_VERSION, slot_id=session.persisted_slot_id,
+            acp_session_id=session.client.session_id, session_key=_resume_key(key),
+            provider_id_hash=digest(provider_id), instance_identity=self.instance_identity,
+            auth_epoch=epoch, auth_bridge=self.settings.auth_bridge,
+            cli_identity=list(session.cli_identity), cli_version=session.cli_version,
+            tier_id=session.tier_id, policy_fingerprint=_policy(
+                self.settings, session.allow_builtins, session.has_mcp, session.read_allowed,
+                session.search_allowed,
+            ),
+            system_hash=session.system_hash, system_structured=session.system_structured,
+            agents_md_hash=session.agents_md_hash, model=session.model, effort=session.effort,
+            tool_hash=session.tool_hash, allow_builtins=session.allow_builtins,
+            read_allowed=session.read_allowed, search_allowed=session.search_allowed,
+            has_mcp=session.has_mcp, had_transient=session.had_transient,
+            turn_counter=session.turn_counter, host_expected=list(session.host_expected),
+            sent_window_hashes=list(window.hashes), sent_window_omitted=window.omitted_messages,
+            sent_window_hash=window.window_hash, created_at=created_at,
+            updated_at=updated_at, expires_at=updated_at + RESUME_TTL_SECONDS,
+        )
+        return PersistedSessionRecord.from_dict(record.to_dict())
+
+    def checkpoint_resumable(self, session, key, provider_id) -> None:
+        session.clear_checkpoint()
+        if (not self.resume_enabled or not session.persistable or session.temporary or session.retire_on_release
+                or session.timed_out_tool is not None or session.finalization_signal is not None
+                or (session.broker and (session.broker.delivery_uncertain
+                                        or getattr(session.broker, "pending", None)
+                                        or session.broker.ledger_near_limit()))):
+            return
+        try:
+            record = self.build_resume_record(session, key, provider_id)
+        except OSError:
+            logger.warning("AGY 认证代次不可用，已放弃保存会话。")
+            return
+        if record:
+            session.resume_pending_record = record
+            session.resume_clean = True
+            session.resume_created_at = record.created_at
 
     @contextmanager
     def waiting(self):
@@ -250,10 +599,29 @@ class Runtime:
             return await discover(self.settings)
 
     def _retire(self, key: str, session: Session, reason: str | None = None) -> asyncio.Task:
-        """Under the pool condition, transfer the key and its slot to one closer."""
+        """在池锁内交接会话，只有正常回收或停机可提交干净记录。"""
+        slot_id = session.persisted_slot_id or (
+            session.resume_pending_record.slot_id if session.resume_pending_record else None
+        )
+        session.persist_on_close = bool(
+            self.resume_enabled and session.resume_clean and session.resume_pending_record is not None
+            and not session.busy and session.persistable and not session.temporary and not session.retire_on_release
+            and session.timed_out_tool is None and session.finalization_signal is None
+            and session.client is not None and session.client.alive
+            and getattr(session.client, "reusable", True)
+            and (reason in {"idle_expired", "pool_evicted"} or (self.stopped and reason is None))
+        )
+        discard = not session.persist_on_close
+        if discard:
+            session.clear_checkpoint()
+
         async def close():
             try:
-                await session.close()
+                try:
+                    await session.close()
+                finally:
+                    if discard and session.persistable and slot_id:
+                        await self.discard_persisted(key, session=session, slot_id=slot_id)
             except BaseException:
                 async with self.pool:
                     for target, victim in list(self.reservations.items()):
@@ -280,7 +648,8 @@ class Runtime:
         # An eviction can outlive the requesting waiter.
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         if reason:
-            self.telemetry.record_eviction(key, reason)
+            # 干净挂起也计入淘汰统计，但不留下阻止后续恢复的标记。
+            self.telemetry.record_eviction(None if session.persist_on_close else key, reason)
         return task
 
     def _claim_retiring_slot(self, key: str) -> bool:
@@ -302,6 +671,11 @@ class Runtime:
         self._retire(old_key, session, "pool_evicted")
         self.reservations[key] = old_key
         return True
+
+    def ensure_sweeper(self):
+        if self.sweeper is None and not self.stopped:
+            BACKGROUND_RUNTIMES.add(self)
+            self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
 
     async def _reserve(
         self, key: str, deadline: float, temporary=False, *, allow_eviction: bool = True,
@@ -337,9 +711,8 @@ class Runtime:
                             if self.callers < self.settings.max_pending and self._claim_retiring_slot(key):
                                 self.reservation_owners[key] = owner
                     if session is not None and not session.busy:
-                        if not temporary and self.sweeper is None:
-                            BACKGROUND_RUNTIMES.add(self)
-                            self.sweeper = asyncio.create_task(self._sweep(), name="agy:idle-reaper")
+                        if not temporary:
+                            self.ensure_sweeper()
                         self.active_leases += 1
                         session.busy = True
                         return session
@@ -376,6 +749,7 @@ class Runtime:
     ):
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用或重新加载。")
+        await self.initialize_resume()
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + self.settings.queue_timeout
         try:
@@ -388,18 +762,45 @@ class Runtime:
                 session.temporary = temporary
         except TimeoutError:
             raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
-        failed = True
+        body_exc: BaseException | None = None
         try:
             yield session
-            failed = False
+        except BaseException as exc:
+            body_exc = exc
+            session.clear_checkpoint()
+            raise
         finally:
+            pending_record = session.resume_pending_record
+            slot_id = session.persisted_slot_id or (
+                pending_record.slot_id if pending_record else None
+            )
+            slot_updated_at = pending_record.updated_at if pending_record else None
+            release_task = asyncio.create_task(self._release(key, session, temporary))
+            cancelled = None
+            while not release_task.done():
+                try:
+                    await asyncio.shield(release_task)
+                except asyncio.CancelledError as exc:
+                    # 先阻止并发退役保存，再等待租约和目录清理完成。
+                    session.clear_checkpoint()
+                    cancelled = exc
+                except Exception:
+                    break
             try:
-                await _join_owned(asyncio.create_task(self._release(key, session, temporary)))
+                release_task.result()
             except Exception:
-                if not failed:
+                if body_exc is not None or cancelled is not None:
+                    logger.warning("AGY 租约释放清理失败，已保留原始异常。")
+                else:
                     raise
-                # _retire 保留失败的槽位供重试，清理错误不能替换原始防重放标志。
-                logger.warning("AGY 租约释放失败，保留本轮原始异常。")
+            finally:
+                if cancelled is not None:
+                    session.clear_checkpoint()
+                    if slot_id and session.persistable:
+                        await self.discard_persisted(
+                            key, session=session, slot_id=slot_id, max_updated_at=slot_updated_at,
+                        )
+                    raise cancelled
 
     async def open(
         self,
@@ -423,6 +824,7 @@ class Runtime:
         allow_builtins: bool = False,
     ) -> dict:
         start_epoch = self.model_epoch
+        session.auth_generation = self.auth_generation
         # 先使旧句柄和本代结算失效，再等待旧 client 清理。
         session.generation = secrets.token_hex(16)
         session.settling_meter = None
@@ -436,13 +838,61 @@ class Runtime:
             session.closing_previous_client = False
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
-        if session.retire_on_release:
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
             raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
         info = await self.launch_info()
         if self.stopped:
             raise AgyError("CLOSED", "插件已停用。")
-        if session.retire_on_release:
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
             raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        flags = self._tool_flags(info, snapshot, allow_builtins)
+        has_mcp, read_allowed, search_allowed = flags
+        tools_mode = any(flags)
+
+        def create_home():
+            if session.home is None:
+                session.home = allocate_home(self.root, canonical=tools_mode and read_allowed)
+            populate_home(
+                session.home, system, tools_mode=tools_mode, settings=self.settings,
+                read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
+            )
+            if session.persisted_slot_id:
+                session.agents_md_hash = file_sha256(session.home / "workspace" / "AGENTS.md") or ""
+
+        async def allocate():
+            epoch = await self._run_disk(current_epoch, self.auth_data_root)
+            slot, home, lease = await self._run_disk(self.resume_store.allocate_slot)
+            self._own_slot(session, slot, home, epoch, lease)
+
+        try:
+            if self.resume_enabled and session.persistable and not session.temporary:
+                await _join_owned(asyncio.create_task(allocate()))
+            await self._run_disk(create_home)
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
+            if session.retire_on_release or session.auth_generation != self.auth_generation:
+                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+            result = await self._start_session(session, info, snapshot, allow_builtins, flags)
+            if not session.temporary and info.identity is not None and start_epoch == self.model_epoch:
+                self._remember_models(catalog(result), info.identity)
+            return result
+        except BaseException:
+            session.retire_on_release = True
+            try:
+                await session.close_unlocked()
+            except Exception:
+                logger.warning("AGY 会话启动失败后清理异常，将保留原始错误。")
+            raise
+
+    def _own_slot(self, session, slot, home, epoch, lease):
+        session.slot_lease = lease
+        session._resume_store = self.resume_store
+        session._auth_data_root = self.auth_data_root
+        session.persisted_slot_id = slot
+        session.home = home
+        session.resume_epoch = epoch
+
+    def _tool_flags(self, info, snapshot, allow_builtins):
         has_mcp = bool(snapshot and snapshot.tools)
         read_allowed = bool(
             allow_builtins
@@ -455,85 +905,162 @@ class Runtime:
             and self.settings.enable_tools
             and self.settings.builtin_search_web == "allow"
         )
-        tools_mode = has_mcp or read_allowed or search_allowed
-        def create_home():
-            # The lifecycle lock covers the worker until it has stopped writing.
-            # Publish ownership immediately after exclusive directory creation.
-            session.home = allocate_home(self.root, canonical=tools_mode and read_allowed)
-            populate_home(
-                session.home, system, tools_mode=tools_mode, settings=self.settings,
-                read_allowed=read_allowed, search_allowed=search_allowed, has_mcp=has_mcp,
-            )
+        return has_mcp, read_allowed, search_allowed
 
-        try:
-            await _join_owned(asyncio.create_task(asyncio.to_thread(create_home)))
-            if self.stopped:
-                raise AgyError("CLOSED", "插件已停用。")
-            if session.retire_on_release:
-                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            session.client = AcpClient(self.settings)
-            await session.client.start(
-                launch_args(
-                    info,
-                    session.home,
-                    customizations_mode=self.settings.agy_customizations_mode,
-                ),
-                session.home / "workspace",
-            )
-            if self.stopped:
-                raise AgyError("CLOSED", "插件已停用。")
-            if session.retire_on_release:
-                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            servers = []
-            if tools_mode:
-                session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
-                if read_allowed and session.client.verified_read:
-                    session.broker.read_workspace = session.home / "workspace"
-                session.broker.client = session.client
-                session.broker.audit_sink = self.record_tool_outcome
-                if has_mcp:
-                    servers = [await session.broker.start()]
-                session.client.tool_broker = session.broker
-            result = await session.client.new_session(
-                session.home / "workspace", servers
-            )
-            if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
-                raise cli_changed()
-            session.cli_identity = info.identity
-            if session.broker:
-                session.broker.session_id = session.client.session_id
-            session.tool_hash = snapshot.fingerprint if has_mcp else ""
-            session.allow_builtins = bool(allow_builtins)
-            if self.stopped:
-                raise AgyError("CLOSED", "插件已停用。")
-            if session.retire_on_release:
-                raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
-            # 普通聊天的 session/new 已包含目录，避免再分配临时 CLI。
-            # 登录切换期间启动的会话不能为新账号填充缓存。
-            if not session.temporary and info.identity is not None and start_epoch == self.model_epoch:
-                self._remember_models(catalog(result), info.identity)
-            return result
-        except BaseException:
-            session.retire_on_release = True
-            try:
-                await session.close_unlocked()
-            except Exception:
-                logger.warning("AGY 会话启动失败后清理异常，将在释放租约时重试。")
-            raise
+    def _check_launch(self, info):
+        if self.stopped:
+            raise AgyError("CLOSED", "插件已停用。")
+        if info.identity is not None and configured_binary_identity(self.settings) != info.identity:
+            raise cli_changed()
 
-    def invalidate_auth(self) -> None:
-        """同步撤销登录切换前的租约，目录回收仍由原退役任务负责。"""
-        self.invalidate_model_cache()
-        for key, session in list(self.sessions.items()):
-            session.retire_on_release = True
+    async def _start_session(self, session, info, snapshot, allow_builtins, flags, record=None):
+        """新建和恢复共用启动与权限边界，绝不接续旧桥或旧账本。"""
+        self._check_launch(info)
+        has_mcp, read_allowed, search_allowed = flags
+        workspace = session.home / "workspace"
+        client = session.client = AcpClient(self.settings)
+        await client.start(
+            launch_args(info, session.home, customizations_mode=self.settings.agy_customizations_mode),
+            workspace,
+        )
+        self._check_launch(info)
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        if record and not client.supports_resume:
+            raise AgyError("UNSUPPORTED", "当前 CLI 未声明会话恢复能力。")
+        servers = []
+        if any(flags):
+            broker = session.broker = ToolBroker(snapshot or ToolSnapshot(None), self.settings)
+            if read_allowed and client.verified_read:
+                broker.read_workspace = workspace
+            broker.client = client
+            broker.audit_sink = self.record_tool_outcome
+            if has_mcp:
+                servers = [await broker.start()]
+            client.tool_broker = broker
+        if record:
+            epoch = await self._run_disk(current_epoch, self.auth_data_root)
+            if session.retire_on_release or epoch != record.auth_epoch:
+                raise AgyError("AUTH", "登录状态已变化，会话恢复已中止。", no_retry=True)
+            result = await client.resume_session(record.acp_session_id, workspace, servers)
+        else:
+            result = await client.new_session(workspace, servers)
+        self._check_launch(info)
+        if session.retire_on_release or session.auth_generation != self.auth_generation:
+            raise AgyError("AUTH", "登录状态已变化，会话启动已中止。", no_retry=True)
+        session.cli_identity = info.identity
+        session.cli_version = info.version
+        session.tier_id = getattr(client, "session_tier_id", None)
+        if record and record.tier_id != session.tier_id:
+            raise AgyError("PROTOCOL", "恢复回执的订阅档位已变化。")
+        if session.broker:
+            session.broker.session_id = client.session_id
+        session.tool_hash = snapshot.fingerprint if has_mcp else ""
+        session.allow_builtins = bool(allow_builtins)
+        session.has_mcp, session.read_allowed, session.search_allowed = flags
+        return result
+
+    async def try_resume(
+        self, session, key, provider_id, request, model, effort, snapshot, *,
+        allow_builtins, tombstone, select_fn,
+    ):
+        if not self.can_try_resume(key, tombstone) or session.temporary or not session.persistable:
+            return None
+        await self.initialize_resume()
+        if not self.resume_enabled:
+            return None
+        binding = _resume_key(key)
+
+        async def consume():
+            # 取消也要等消费事务交回租约，再由统一清理路径释放。
+            consumed = await self._run_disk(self.resume_store.consume, binding)
+            if consumed is None:
+                return None
+            record, lease = consumed
+            self._own_slot(session, record.slot_id, self.resume_root / record.slot_id,
+                           record.auth_epoch, lease)
+            session.resume_key = binding
+            return record
+
+        async with session.lifecycle:
+            if self.stopped:
+                raise AgyError("CLOSED", "插件已停用。")
             if session.client is not None:
-                session.client.invalidate_auth()
-            if not session.busy:
-                self._retire(key, session, None if self.stopped else "auth_changed")
+                return None
+            start_epoch = self.model_epoch
+            session.auth_generation = self.auth_generation
+            try:
+                record = await _join_owned(asyncio.create_task(consume()))
+                if not record:
+                    return None
+                info = await self.launch_info()
+                home = await self._run_disk(verify_persisted_home, self.resume_root, record.slot_id)
+                flags = self._tool_flags(info, snapshot, allow_builtins)
+                epoch = await self._run_disk(current_epoch, self.auth_data_root)
+                agents_hash = (
+                    await self._run_disk(file_sha256, home / "workspace" / "AGENTS.md")
+                    if home else None
+                )
+                mismatch = match_persisted_binding(
+                    record, expected_provider_hash=digest(provider_id),
+                    expected_instance_identity=self.instance_identity, expected_session_key=binding,
+                    expected_auth_epoch=epoch, expected_auth_bridge=self.settings.auth_bridge,
+                    expected_cli_identity=info.identity, expected_cli_version=info.version,
+                    expected_policy_fingerprint=_policy(self.settings, allow_builtins, *flags),
+                    expected_agents_md_hash=agents_hash, now=time.time(),
+                )
+                if (mismatch or not home or start_epoch != self.model_epoch
+                        or flags != (record.has_mcp, record.read_allowed, record.search_allowed)):
+                    await session.close_unlocked()
+                    return None
+                decision = check_persisted_reuse(
+                    record, request, model, effort, snapshot,
+                    allow_builtins=allow_builtins, tombstone=tombstone,
+                )
+                if not decision.reuse:
+                    await session.close_unlocked()
+                    return None
+                await self._run_disk(scrub_auth_file, home)
+                await self._run_disk(ensure_strict_settings, home)
+                if self.settings.auth_bridge:
+                    await self._run_disk(bridge_auth, home)
+                if await self._run_disk(verify_persisted_home, self.resume_root, record.slot_id) != home:
+                    raise OSError("恢复目录已失效。")
+                result = await self._start_session(
+                    session, info, snapshot, allow_builtins, flags, record,
+                )
+                await select_fn(
+                    session.client, result, model, effort, fallback_effort=self.settings.thought_level,
+                )
+                self._check_launch(info)
+                epoch = await self._run_disk(current_epoch, self.auth_data_root)
+                if start_epoch != self.model_epoch or epoch != record.auth_epoch:
+                    raise AgyError("AUTH", "登录状态已变化，会话恢复已中止。", no_retry=True)
+                session.system_hash = record.system_hash
+                session.system_structured = record.system_structured
+                session.agents_md_hash = record.agents_md_hash
+                session.model, session.effort = model, effort
+                session.had_transient = record.had_transient
+                session.turn_counter = record.turn_counter
+                session.host_expected = list(record.host_expected)
+                session.sent_window = SentWindow(
+                    list(record.sent_window_hashes), record.sent_window_omitted, record.sent_window_hash,
+                )
+                session.resume_created_at = record.created_at
+                self._remember_models(catalog(result), info.identity)
+                return decision, result
+            except BaseException as exc:
+                should_reraise = _preserves_error(exc)
+                if should_reraise:
+                    session.retire_on_release = True
+                try:
+                    await session.close_unlocked()
+                except Exception:
+                    logger.warning("AGY 会话恢复失败后清理异常，将保留原始错误。")
+                if should_reraise:
+                    raise
+                logger.warning("AGY 跨重启会话恢复失败，将回退冷重建。")
+                return None
 
     def invalidate_model_cache(self):
         self.model_epoch += 1
@@ -654,6 +1181,7 @@ class Runtime:
         effort: str,
         snapshot: ToolSnapshot | None = None,
         *,
+        persistable: bool = True,
         meter: TurnMeter | None = None,
         provider_id: str = "",
         logical_request_id: str | None = None,
@@ -675,6 +1203,7 @@ class Runtime:
                 monotonic=time.monotonic,
                 warn=logger.warning,
             ),
+            persistable=persistable,
             meter=meter,
             provider_id=provider_id,
             logical_request_id=logical_request_id,
@@ -691,6 +1220,8 @@ class Runtime:
     async def _sweep(self) -> None:
         while True:
             await asyncio.sleep(min(30, self.settings.idle_ttl))
+            if self.resume_enabled:
+                await self._maintain_resume(False)
             async with self.pool:
                 now = self.clock()
                 for key, (session, task) in list(self.retiring.items()):
@@ -711,6 +1242,7 @@ class Runtime:
         await _join_owned(self.shutdown)
 
     async def _shutdown(self) -> None:
+        await self.initialize_resume()
         async with self.pool:
             self.pool.notify_all()
         if self.model_refresh:

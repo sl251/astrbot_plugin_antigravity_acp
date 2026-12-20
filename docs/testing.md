@@ -31,7 +31,7 @@
 | AstrBot 日志与插件市场分发 | `python -m unittest tests.test_acp tests.test_issue38_quota tests.test_release_hygiene -v` |
 | CLI、登录与无生成检测 | `python -m unittest tests.test_acp tests.test_child_env tests.test_process_hardening tests.test_auth_config tests.test_login tests.test_diagnostics tests.test_onboarding tests.test_issue38_quota -v` |
 | #98 架构分层边界、状态所有权与单轮清理契约 | `python -m unittest tests.test_architecture_boundaries tests.test_state_ownership tests.test_turn_boundaries -v` |
-| #123 AGY 1.6.1 协议、登录失效与重启隔离 | `python -m unittest tests.test_agy_161_protocol tests.test_sessions tests.test_tool_pipeline tests.test_onboarding tests.test_paths -v` |
+| #123 AGY 1.6.1 协议与实验性跨重启会话恢复 | `python -m unittest tests.test_agy_161_protocol tests.test_session_resume tests.test_sessions tests.test_tool_pipeline tests.test_onboarding tests.test_paths -v` |
 
 改动运行时日志或导入时，在未加载宿主依赖的环境运行 `python -S -m agy_provider.probe --help` 和 `python -S -c "import agy_provider.mcp_bridge"`，检查预检命令入口和 relay 模块能否独立导入。
 
@@ -169,15 +169,11 @@ git diff --check
 
 ### AGY 1.6.1 协议与跨重启恢复验收（#123）
 
-**交付范围**。只交付协议修复和运行时防护。跨重启恢复试验已撤回，以下旧版本的缓存数据、清理开关和测试模块仅供追溯。当前版本始终冷建新进程会话，不能宣称获得跨进程缓存收益。
+**交付范围与部署前提**。交付 AGY `1.6.1` 协议核验与权限拒绝防重试修复（P0）、默认关闭的实验性跨重启 ACP 会话恢复（P1，`experimental_session_resume=false`）、登录失效同步撤销与发包前检查点严格撤销加固，以及陈旧目录清理的重解析点/符号链接防护。基线为 `856b2459`（v0.15.7），并已同步合并含 #125 的最新 `main`。致谢开源参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索；本实现为原生重构编写，未复制第三方源码。
 
-- 在 `3f02f47` 用隔离的合成历史验证，已有活跃会话在另一进程持有索引锁时仍可发包。注入写入失败、替换失败或只读错误后也能发包，另一运行时还能取回旧槽位。单独注入撤销提交后的目录删除失败只留下孤儿目录。冷建分配槽位时持续占锁则会超时退出。内存标记无法覆盖进程异常退出。
-- 同一基线下 Linux Docker 中的官方 1.6.1 实测，两个合成会话关闭后单槽位普通文件分别为 1,463,231 和 1,661,230 字节。后者包含 32 条历史、1 张历史图片和约 32 KB 工具结果。整个恢复目录按 `st_blocks × 512` 累计 3,973,120 字节（不计根目录自身）。两槽位均未见已知 OAuth 文件路径，不能据此保证没有敏感数据。索引只存元数据与哈希，16 MiB 限制和槽位 LRU 均未限制轨迹字节，过期清理依赖运行中的维护任务。恢复路径撤回后不再分配这些槽位。
-- **试用旧提交的维护者**应先停止所有旧实例及 CLI 子进程，确认私有插件数据根、实例命名空间和目录归属，按需离线移除各实例的 `resume/`（含索引和槽位）以及根下旧 `auth-epoch-v1.json`。遇到链接、重解析点或挂载点先核实目标，不要递归跟随。新版本不访问这些旧检查点，也不会跨进程替旧版删除目录。不要与仍可恢复的旧版混跑或带旧目录回退。清历史、删会话和卸载均不能替代该检查。
-- **最终交付隔离复验（2026-12-21，`xiaoyu` Linux 容器，官方原生 `/AstrBot/data/tools/agy/antigravity` `1.6.1`，`gemini-4-hydrogen` / `low`）**：在撤回跨重启恢复后的最终分支上完成隔离端到端实测——无生成预检通过（`1.6.1`，10 个模型）；同进程复用正常（`reused=True`、`history_relation="exact"`、`replay_bytes=0`，缓存命中率 82.0%），篡改历史触发冷重建并清理旧目录；跨重启即使携带旧 `experimental_session_resume=true` 亦冷建新目录且不触碰遗留 `resume/`；`invalidate_auth()` 即刻使连接失效并按 `auth_changed` 重建；`SIGKILL` 强杀 CLI 子进程后安全退役并冷建新进程；懒加载与提前加载 MCP（`echo_probe` + `ping_probe`）均闭环通过且权限零拒绝；权限拒绝空 `end_turn` 准确归因 `TOOL_PERMISSION`（`no_retry=True`、`no_fallback=False`）并退役会话；`cleanup_stale_dirs()` 回收过期目录且跳过 POSIX 软链。
-- 重新评估的前提包括官方可验证的账号和轨迹绑定、发包前可持久撤销、崩溃与跨进程互斥验证、单槽和实例实际磁盘预算、有界扫描和安全删除。真实换号、同档换号、同账号重新登录及凭据刷新未验证。不得读取或留存 OAuth 内容。
-
-**历史试验记录**。基线为 `856b2459`（v0.15.7）。致谢开源参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索；本实现为原生重构编写，未复制第三方源码。
+- **受信任单用户、单账号边界**：插件内登录切换自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并清理 `resume/`；插件外部手动执行 `agy login` 换号属于不受支持的操作（换号前应停服并清理恢复目录）。不读取、复制或哈希 OAuth 凭据，不调用 `login --status` 识别账号。
+- **检查点撤销失败 fail-closed 修复**：针对 `3f02f47` 复现的“锁超时、写入/替换失败、只读/满盘或旧槽位被占用时仍继续发包”问题，发包前 `discard_persisted(..., strict=True)` 须在索引事务内原子删除旧绑定并写入撤销水位；任一撤销失败均直接阻断发送（`CLOSED`，`no_retry=True`）并退役会话，旧运行时延迟保存亦被撤销水位拒绝并销毁。
+- **隐私与磁盘预算边界**：`index-v1.json` 仅存元数据与哈希（受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载可自动清理 `resume/`。
 
 - **协议实测（2026-12-20，`xiaoyu` Linux 容器，官方原生 `/AstrBot/data/tools/agy/antigravity` `1.6.1`，`gemini-4-hydrogen` / `low`）**：
   - 握手声明 `agentInfo={"name":"Antigravity ACP Server","version":"1.6.1"}`、`sessionCapabilities` 含 `resume/close/load/list/additionalDirectories/fork`、`_meta.antigravity` 含 `tier/systemPrompt.append/autoReview/turnUsage: true`；`available_commands_update` 下发 14 条命令。MCP 建连首帧为 `server/discover`（`2026-07-28`），回 `-32601` 后自动回退 `initialize`（`2025-11-25`）。

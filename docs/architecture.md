@@ -21,9 +21,9 @@ flowchart LR
 ## 会话、历史与防重放
 
 - [sessions.py](../agy_provider/sessions.py) 管理会话池、租约、CLI 启动、模型目录和回收。宿主入口按 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。
-- 仅复用通过历史和策略检查的活跃会话。插件内登录开始、成功或失败时清空模型目录，撤销存量连接并退役旧会话。发包前在写锁内复核连接和轮次状态。外部 `agy login` 不触发该回调，换号前应停止服务，换号后重新启动。不同账号不要共用运行中的服务或数据目录。
-- 每次运行使用新的 `runtime-*/session-*` 目录。重启后只用宿主提供的历史冷建，插件不读写跨重启检查点，旧的 `experimental_session_resume=true` 无效。订阅档位、本地代次、文件属性或相同历史均无法证明账号连续性。[试验结论与旧目录处理](testing.md#agy-161-协议与跨重启恢复验收123)
-- CLI 的工作区、数据库、图片、工具结果和日志可能包含私人内容，认证链接也可能被 CLI 改写为普通文件。应限制数据根的权限。清空历史或删除宿主会话没有同步擦除 CLI 文件的保证。正常退役会删除对应隔离目录，异常退出可能残留。启动清理只做有界扫描并跳过符号链接与重解析点，尝试回收符合条件且已满一小时的旧临时目录，不保证卸载时清盘。现有进程数、输入与图片预算不限制活跃 CLI 的总磁盘写入量。
+- 仅复用通过历史和策略检查的活跃会话。插件内登录开始、成功或失败时清空模型目录，轮换 `auth-epoch-v1.json`、同步撤销存量连接与空闲会话并清理跨重启恢复目录。发包前在写锁内复核连接和轮次状态。外部手动 `agy login` 换号属于不受支持的操作，换号前应停服并清理恢复目录，不同账号不要共用运行中的服务或数据目录。
+- 默认情况下每次运行使用新的 `runtime-*/session-*` 目录，重启后按宿主历史冷建。显式开启默认关闭的 `experimental_session_resume` 后（仅适用于受信任的单用户、单账号部署），[session_resume.py](../agy_provider/session_resume.py) 在 `<data_root>/<namespace>/resume/` 维护跨重启索引（24 小时 TTL、最多 `max_slots` 槽位、`16 MiB` 索引序列化字节预算与 LRU 淘汰）。发包前必须先将旧检查点从索引原子撤销并写入撤销水位；锁超时、只读、满盘、原子替换或槽位占用导致撤销失败时直接中止发包（`CLOSED`，`no_retry=True`）并退役会话，且拒绝旧运行时延迟保存覆写新轮次。关闭该开关并重载后自动清理 `resume/`。
+- 明确区分索引与本地轨迹的隐私与磁盘边界：`index-v1.json` 仅保存脱敏元数据与哈希、不保存对话正文，但 CLI 的工作区、数据库、图片、工具结果和日志可能包含私人内容，认证链接在运行期也可能被 CLI 改写为普通文件（保存检查点前会清扫已知认证文件）。应限制数据根权限。清空历史、删除宿主会话或插件卸载不保证同步擦除全部 CLI 文件；正常退役删除对应隔离目录，异常退出可能残留。启动清理只做有界扫描并跳过符号链接与重解析点，尝试回收满一小时的陈旧临时目录。现有索引字节与槽位数量限制不约束活跃 CLI 或实际轨迹总磁盘占用（轨迹级磁盘预算留作后续优化）。
 - 普通 `session/new` 握手可更新模型目录。缓存有效期 300 秒，校验 CLI 身份和失效代次。并发查询共享一次探测，最后一名等待者离开后取消未完成的探测。探测只能使用空位，池满时可返回 `BUSY`。探测占用最后一个并发名额时，聊天优先，查询可收到 `BUSY`。新聊天在探测清理期间等待释放空位，遵守既有的排队上限和超时。聊天握手刷新目录后会直接唤醒等待中的查询。
 - [turn_runner.py](../agy_provider/turn_runner.py) 用 `TurnExecutionState` 集中保存单轮执行状态，分阶段完成恢复校验（`validate_recovery_gate`）、EMPTY 去重（`check_empty_dedupe`）、提示词准备（`prepare_turn_prompt`）、终态提交（`finalize_turn_done`）和退出结算（`settle_turn_exit`）。`Runtime.stream()` 同步构造延迟 `TurnHooks` 工厂并直接返回 `run_stream_turn()` 原生异步生成器，保留 `athrow()`/`aclose()` 等价语义，并在关闭事件源与结算退出后释放租约。会话复用策略仍由 [session_policy.py](../agy_provider/session_policy.py) 提供：`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
 - [messages.py](../agy_provider/messages.py) 将当前输入与有界历史分开。确认的 `_no_save` 临时文本和图片照常发送，只从预期回放排除。宿主序列化丢标记时，按原消息位置或原始附加块顺序精确核对内容，回放结果有歧义时保留原块。默认 `strict`，`structured` 只接受验证过的 `agy_context_parts`。模型、档位、稳定 system、工具指纹或历史变化均可能重建。历史图片统一以规范哈希参与会话复用。
@@ -96,7 +96,7 @@ AstrBot 可在一条 `role=tool` 结果后附一条图片 `role=user` 消息。�
 
 | 层级 | 包含模块 | 依赖约束与状态所有权 |
 | --- | --- | --- |
-| 纯逻辑叶模块 | `tool_schema`、`tool_snapshot`、`session_policy`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage` | 零 `astrbot` 与运行时依赖；负责 Schema 校验、目录快照、历史复用决策、报文规范化、通知分类和诊断汇总。 |
+| 纯逻辑叶模块 | `tool_schema`、`tool_snapshot`、`session_policy`、`session_resume`、`messages`、`schema_formats`、`schema_regex`、`errors`、`notices`、`telemetry`、`config`、`builtin_tools`、`context_usage` | 零 `astrbot` 与运行时依赖；负责 Schema 校验、目录快照、历史复用决策、跨重启绑定与索引存储、报文规范化、通知分类和诊断汇总。 |
 | 核心运行时层 | `tools`、`transport`、`tool_turn`、`turn_runner`、`sessions` | 不反向依赖宿主适配或 WebUI 模块，`astrbot` 仅限 `logger`；权限与观察账本归 `ToolBroker`，单轮状态与清理归 `turn_runner`，会话池与启动管理归 `sessions`。 |
 | 宿主适配与管理层 | `host_registry`、`host_turn`、`provider`、`host_compat`、`onboarding`、`monitoring`、`session_admin`、`routing`、`main` | 不再对 `provider` 做循环懒导入；宿主输入标准化归 `host_turn`，`LLMResponse` 构造与宿主防重放守卫收敛于 `provider`。 |
 - [telemetry.py](../agy_provider/telemetry.py) 区分 `reported`（取得 usage）、`not_sent`（未发模型 prompt，可记零）、`unavailable`（已发出，缺失量保持 `null`）。[monitoring.py](../agy_provider/monitoring.py) 只读本地快照，[quota.py](../agy_provider/quota.py) 是独立的官方 CLI 额度查询服务：CLI ≥ 1.5.22 使用官方子命令 `agy usage --json`，CLI 1.5.17～1.5.21 保留兼容旧版 `-p "/usage"`，统一投影结构并支持 60s 缓存、singleflight 并发合并、指数退避冷却与重置边界复核。

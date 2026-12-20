@@ -75,6 +75,8 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 
 `eager_mcp_tools` 在 AstrBot 的插件配置中保存，重载后应用。填写宿主工具名或 MCP 暴露名，也可填 `["*"]` 为当前可用的全部工具启用提前加载。省略或填 `[]` 时沿用 CLI 默认加载方式。选择性加载已在官方 AGY CLI 1.5.26 的 ACP 会话中验证。[配置定义](../_conf_schema.json) · [实测记录](testing.md#v0130-宿主工具与额度回归)
 
+`experimental_session_resume`（默认 `false`）在 AstrBot 的插件配置中保存，重载后生效。开启后对具备持久实例身份且干净结束的会话保留无 OAuth 残留的独立轨迹目录（最多 24 小时，按 LRU 淘汰），支持宿主重启、插件热重载、空闲回收及容量淘汰后经 `session/resume` 恢复并重建全新工具桥；插件内登录切换与单会话手动重建会自动失效清盘，无法检测外部手动 `agy login` 换号。关闭并重载即可回退并自动清理残留目录。[配置定义](../_conf_schema.json) · [实测记录](testing.md#agy-161-协议与跨重启恢复验收123)
+
 ## 官方 CLI 额度
 
 GET `monitor/quota` 仅读内存缓存并核验环境，不启动 CLI。进入监控、页面恢复或登录结束时先 GET，缺失或过期才尝试一次按需 POST。GET 失败、缺少面板就绪条件或登录忙碌时跳过自动 POST。常规监控轮询不触发额度查询；仅在 `query_method="usage_subcommand"`（CLI ≥ 1.5.22）且 `auto_refresh_supported=true` 时，面板会在监控页可见期间按本地偏好（默认开启，60/120/300 秒可调）先 GET 核对缓存新鲜度再按需刷新，并在某额度桶跨过 `fetched_at < reset_time <= now` 时触发一次复核，已过期重置时间不会循环重查。
