@@ -34,7 +34,7 @@ Google permits third-party integrations through supported ACP interfaces. Your a
 2. Upload the plugin package from the [latest release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/latest) via AstrBot's plugin manager, then reload the plugin. You can also [install from source](README.md#quick-start).
 3. Open **Antigravity ACP → Initial setup** in AstrBot WebUI, or send `/agy setup` as an administrator. Use the language selector for English if needed. In **Environment & sign-in**, check the environment and complete official browser sign-in. If prompted for a callback code, paste it in the panel, never in a public chat. Under **Models**, choose **Add model**, select an available model, choose an effort and instance mode, then save. **Chat only** is a good first choice. Set the instance as the global default if you want AstrBot to route new chats to it.
 
-**Upgrading to [v0.15.6](CHANGELOG.md#01562026-12-20)** keeps your existing settings. This release fixes false permission errors on some host tool notifications and supports domain filters in web searches. Reload the plugin and send `/agy status` to check the version. Open Monitoring for session rebuilds and turn details, or go to Tool permissions → Instance capabilities to check a specific model.
+**Upgrading to [v0.15.7](CHANGELOG.md#01572026-12-20)** keeps your existing settings. This release adds optional persisted user message alignment, improves host-trim rebuild hints, and fixes setup modal select alignment and scroll lock. Reload the plugin and send `/agy status` to check the version. Open Monitoring for session rebuilds and turn details, or go to Tool permissions → Instance capabilities to check a specific model.
 
 ### Configuration notes
 

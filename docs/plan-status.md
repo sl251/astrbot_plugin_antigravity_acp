@@ -1,11 +1,13 @@
 # 计划与历史资料状态索引
 
-当前审计基线为 [v0.15.6（2026-12-20）](../CHANGELOG.md#01562026-12-20)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
+当前审计基线为 [v0.15.7（2026-12-20）](../CHANGELOG.md#01572026-12-20)，宿主范围为 `>=4.29.4,<4.31`。当前实现与入口以 [AGENTS.md](../AGENTS.md) 为准。下列证据适用于各自的提交、环境和场景。Issue 的关闭与验收是独立状态。
 
 ## 近期已实现及证据范围
 
 | Issue / PR | 已实现 | 已验证与仍缺证据 |
 | --- | --- | --- |
+| [#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) / [#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) / [PR #121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121) | v0.15.7 支持可选持久化用户消息副本对齐并补充历史裁剪排查提示 | 离线回归与 PR 矩阵 CI 覆盖文本/图片副本对齐、隔离缓存、工具续轮与监控文案。尚待宿主扩展侧（PC #1472）联调验证。 |
+| [PR #122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122) | v0.15.7 移除弹窗遮罩模糊滤镜、提升弹窗至顶层挂载并修复视口锁滚 | 前端测试与无头 Chrome 沙箱 iframe 覆盖锁滚与 DOM/CSS 契约。Windows 高 DPI 真实宿主 iframe 待真机确认。 |
 | [#116](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/116) / [PR #118](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/118) | v0.15.6 兼容已登记宿主工具的裸名通知 | 模拟 CLI 与真实 MCP relay 覆盖带前缀的权限申请和结果回填。报告环境尚待联测。 |
 | [PR #117](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/117) | v0.15.6 兼容网页搜索的域名与搜索类型参数 | 离线测试覆盖合法参数、跨帧一致性和次数预算。搜索仍受事后观测限制。 |
 | [PR #115](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/115) | v0.15.5 支持宿主追加少量纯文本助手消息后复用会话 | [离线回归](../tests/test_issue114_host_append.py)覆盖复用及超限重建。 |

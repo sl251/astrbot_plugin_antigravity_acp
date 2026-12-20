@@ -2,6 +2,24 @@
 
 记录各版本面向用户的功能、修复、兼容性及升级须知。开发过程与测试详情可查阅对应 PR、Issue 和 Actions 历史。
 
+## 0.15.7（2026-12-20）
+
+### 中文
+
+- **支持可选的持久化当前用户消息副本对齐。** 当宿主扩展在出站投影时裁剪图片说明或替换图片，导致下一轮宿主历史与出站内容不一致时，可通过 `agy_persisted_user` 传入持久化副本（`agy_persisted_user_version = 1`），由插件在隔离缓存中计算下轮历史摘要，避免误触发 `history_rewrite` 重建。缺省、超限或校验失败时静默回退原有逻辑；实际出站内容和工具续轮边界保持不变。[#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **补充历史裁剪重建提示与排障说明。** 保持 `host_trim` 严格重建策略不变，更新运行监控面板的重复主因提示与排障文档，引导排查 AstrBot 的 `max_turns` 与 `trim_turns` 配置。[#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **修复设置页弹窗下拉框偏移与背景锁滚问题。** 移除弹窗遮罩层的 `backdrop-filter`，将弹窗移至 `<body>` 顶层挂载，并将横向溢出裁剪收敛至 `body` 以恢复弹窗打开时的视口锁滚，改善高 DPI 缩放及 iframe 嵌入场景下原生下拉菜单错位问题。[#122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122)
+
+升级无需修改配置。重载插件后可用 `/agy status` 核对版本。如需回退，保留配置与数据目录，重装 [v0.15.6](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.6) 并重载。
+
+### English
+
+- **Added optional persisted current-user message alignment.** Trusted host extensions that strip captions or transform images during outbound projection can now pass `agy_persisted_user` (`agy_persisted_user_version = 1`) so the plugin computes the next-turn history digest in an isolated cache and avoids false `history_rewrite` rebuilds. Missing, invalid, or over-budget copies silently fall back to the existing alignment path while keeping outbound payloads and tool continuation boundaries unchanged. [#119](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/119) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **Improved host-trim rebuild hints and troubleshooting docs.** Preserved strict rebuild behavior on `host_trim` and updated monitoring hints and docs to guide checking AstrBot's `max_turns` and `trim_turns` settings. [#120](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/120) [#121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121)
+- **Fixed setup modal select alignment and viewport scroll lock.** Removed `backdrop-filter` from `.modal-backdrop`, moved modals to top-level `<body>` children, and scoped `overflow-x: clip` to `body` so `body.has-modal` properly locks viewport scrolling and avoids misplaced native `<select>` popups in high-DPI iframe environments. [#122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122)
+
+No configuration changes are needed. Reload the plugin and run `/agy status` to check the version. To roll back, keep your configuration and data directory, reinstall [v0.15.6](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.15.6), and reload.
+
 ## 0.15.6（2026-12-20）
 
 ### 中文
