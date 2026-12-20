@@ -21,6 +21,9 @@ flowchart LR
 ## 会话、历史与防重放
 
 - [sessions.py](../agy_provider/sessions.py) 管理会话池、租约、CLI 启动、模型目录和回收。宿主入口按 Provider、宿主会话和 conversation 确定身份。工具轮交接后，入口按所有者令牌释放，并以事件唤醒等待者。活跃工具轮等待回填时，同会话新请求按 `queue_timeout` 等待。
+- 仅复用通过历史和策略检查的活跃会话。插件内登录开始、成功或失败时清空模型目录，撤销存量连接并退役旧会话。发包前在写锁内复核连接和轮次状态。外部 `agy login` 不触发该回调，换号前应停止服务，换号后重新启动。不同账号不要共用运行中的服务或数据目录。
+- 每次运行使用新的 `runtime-*/session-*` 目录。重启后只用宿主提供的历史冷建，插件不读写跨重启检查点，旧的 `experimental_session_resume=true` 无效。订阅档位、本地代次、文件属性或相同历史均无法证明账号连续性。[试验结论与旧目录处理](testing.md#agy-161-协议与跨重启恢复验收123)
+- CLI 的工作区、数据库、图片、工具结果和日志可能包含私人内容，认证链接也可能被 CLI 改写为普通文件。应限制数据根的权限。清空历史或删除宿主会话没有同步擦除 CLI 文件的保证。正常退役会删除对应隔离目录，异常退出可能残留。启动清理只尝试回收符合条件且已满一小时的旧临时目录，不保证卸载时清盘。现有进程数、输入与图片预算不限制活跃 CLI 的总磁盘写入量。
 - 普通 `session/new` 握手可更新模型目录。缓存有效期 300 秒，校验 CLI 身份和失效代次。并发查询共享一次探测，最后一名等待者离开后取消未完成的探测。探测只能使用空位，池满时可返回 `BUSY`。探测占用最后一个并发名额时，聊天优先，查询可收到 `BUSY`。新聊天在探测清理期间等待释放空位，遵守既有的排队上限和超时。聊天握手刷新目录后会直接唤醒等待中的查询。
 - [turn_runner.py](../agy_provider/turn_runner.py) 用 `TurnExecutionState` 集中保存单轮执行状态，分阶段完成恢复校验（`validate_recovery_gate`）、EMPTY 去重（`check_empty_dedupe`）、提示词准备（`prepare_turn_prompt`）、终态提交（`finalize_turn_done`）和退出结算（`settle_turn_exit`）。`Runtime.stream()` 同步构造延迟 `TurnHooks` 工厂并直接返回 `run_stream_turn()` 原生异步生成器，保留 `athrow()`/`aclose()` 等价语义，并在关闭事件源与结算退出后释放租约。会话复用策略仍由 [session_policy.py](../agy_provider/session_policy.py) 提供：`compare_history()` 用 `host_expected` 核验宿主历史，`sent_window` 单独记录实际发送窗口。相同尾部不足以证明可复用。
 - [messages.py](../agy_provider/messages.py) 将当前输入与有界历史分开。确认的 `_no_save` 临时文本和图片照常发送，只从预期回放排除。宿主序列化丢标记时，按原消息位置或原始附加块顺序精确核对内容，回放结果有歧义时保留原块。默认 `strict`，`structured` 只接受验证过的 `agy_context_parts`。模型、档位、稳定 system、工具指纹或历史变化均可能重建。历史图片统一以规范哈希参与会话复用。
