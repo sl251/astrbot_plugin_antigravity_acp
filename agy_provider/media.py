@@ -781,6 +781,125 @@ class _Images:
         return result
 
 
+def _persisted_image(part, remaining):
+    """Accept only inline data or a historical URL. Never open a path for a hint."""
+    kind = part["type"]
+    if kind == "image" and part.keys() <= {"type", "mimeType", "data", "_no_save"}:
+        source, mime = part.get("data"), part.get("mimeType")
+        if type(source) is not str or type(mime) is not str:
+            raise ValueError
+        if len(source) > remaining * 4 // 3 + 256:
+            raise ValueError
+        declared = _declared_mime(mime)
+        encoded = source
+    elif kind == "image_url" and part.keys() <= {"type", "image_url", "_no_save"}:
+        item = part.get("image_url")
+        if (
+            type(item) is not dict or not item.keys() <= {"url", "id"}
+            or type(item.get("url")) is not str
+        ):
+            raise ValueError
+        ident = item.get("id")
+        if ident is not None and (type(ident) is not str or len(ident) > 4096):
+            raise ValueError
+        source, declared = item["url"], None
+        if source.startswith(("https://", "http://")):
+            if len(source) > 8192:
+                raise ValueError
+            _url(source)
+            return source, None, 0
+        if (
+            not source.startswith("data:") or len(source) > remaining * 4 // 3 + 256
+            or not source.isascii()
+        ):
+            raise ValueError
+        meta, _, encoded = source.partition(",")
+        if not meta.endswith(";base64") or meta[5:-7] not in MIMES:
+            raise ValueError
+    else:
+        raise ValueError
+    if not encoded or len(encoded) % 4 or not encoded.isascii():
+        raise ValueError
+    padding = 2 if encoded.endswith("==") else int(encoded.endswith("="))
+    size = len(encoded) // 4 * 3 - padding
+    if size > remaining:
+        raise ValueError
+    return source, declared, size
+
+
+def _persisted_user_parts(hint, settings):
+    """Snapshot a bounded plain-data message before any asynchronous work."""
+    if (
+        type(hint) is not dict or hint.keys() != {"role", "content"}
+        or type(hint["role"]) is not str or hint["role"] != "user"
+    ):
+        raise ValueError
+    parts = hint["content"]
+    if type(parts) is str:
+        parts = [{"type": "text", "text": parts}]
+    if type(parts) is not list or not 1 <= len(parts) <= 128:
+        raise ValueError
+    kept, sources = [], []
+    text_left = settings.history_bytes
+    image_left = settings.image_max_bytes
+    for part in parts:
+        if type(part) is not dict or type(part.get("_no_save", False)) is not bool:
+            raise ValueError
+        if is_temporary(part):
+            continue
+        kind = part.get("type")
+        if type(kind) is not str:
+            raise ValueError
+        if kind == "text" and part.keys() <= {"type", "text", "_no_save"}:
+            value = part.get("text")
+            if type(value) is not str or len(value) > text_left:
+                raise ValueError
+            text_left -= len(value.encode())
+            if text_left < 0:
+                raise ValueError
+            kept.append({"type": kind, "text": value})
+            continue
+        if not settings.enable_images or len(sources) >= settings.image_max_count:
+            raise ValueError
+        source, declared, size = _persisted_image(part, image_left)
+        image_left -= size
+        sources.append((source, declared))
+        if declared is None:
+            kept.append({"type": kind, "image_url": {"url": source}})
+        else:
+            kept.append({"type": kind, "mimeType": declared, "data": source})
+    if not sources and not any(p["text"].strip() for p in kept):
+        raise ValueError
+    return kept, sources
+
+
+async def prepare_persisted_user(hint, settings, cache, scope):
+    """Predict the next history entry without registering media for replay."""
+    try:
+        kept, sources = _persisted_user_parts(hint, settings)
+        if not sources:
+            return kept
+        async with asyncio.timeout(settings.image_timeout):
+            if settings.keep_recent_image_turns == 0:
+                # Match non-replayed history directly. Only fingerprints or
+                # non-sendable placeholders are needed, never decoded pixels.
+                return await _Images(settings, cache, scope).parts(kept, historical=True)
+            # Recent images may change during validation (e.g. JPEG trailers).
+            # Keep their canonical fingerprints private to this hint.
+            private = ImageFingerprints()
+            verifier = _Images(settings, private, scope)
+            for source, declared in sources:
+                key = verifier._key(source, declared)
+                known = cache.entries.get(key)
+                if known is not None:
+                    private.remember(key, known)
+                elif declared is not None or source.startswith("data:"):
+                    await verifier.block(source, declared)
+            return await verifier.parts(kept, historical=True)
+    except (AgyError, TimeoutError, ValueError, OSError):
+        return None
+
+
 def _merge_parts(left, right):
     if isinstance(left, str):
         left = [{"type": "text", "text": left}] if left else []

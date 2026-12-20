@@ -494,7 +494,7 @@ export const messages = {
   "若常在较长间隔后继续聊天，可调高空闲回收时间。": "For longer gaps between messages, consider increasing the idle timeout.",
   "若经常切换会话，可在内存允许时调高会话池上限。": "If you switch between chats often, consider a larger session pool if memory permits.",
   "请检查是否有插件在每轮改写旧消息。": "Check whether a plugin rewrites earlier messages on each turn.",
-  "请检查 AstrBot 的历史保留轮数和压缩设置。": "Check the AstrBot history length and compression settings.",
+  "宿主裁掉旧消息后需要重建。若 AstrBot 仍按轮数截断，请检查 max_turns 和 trim_turns。": "Removing older messages requires a session rebuild. If AstrBot trims by turn count, check max_turns and trim_turns.",
   "请检查人格或插件是否每轮都在更改系统提示。": "Check whether a persona or plugin changes the system prompt on every turn.",
   "请检查每轮提供的工具列表和参数声明是否稳定。": "Check whether the tool list or parameter schemas change across turns.",
   "未发送请求": "Request not sent",

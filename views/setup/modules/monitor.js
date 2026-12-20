@@ -8,7 +8,7 @@ const reuseTips = {
   idle_expired: "若常在较长间隔后继续聊天，可调高空闲回收时间。",
   pool_evicted: "若经常切换会话，可在内存允许时调高会话池上限。",
   history_rewrite: "请检查是否有插件在每轮改写旧消息。",
-  history_host_trim: "请检查 AstrBot 的历史保留轮数和压缩设置。",
+  history_host_trim: "宿主裁掉旧消息后需要重建。若 AstrBot 仍按轮数截断，请检查 max_turns 和 trim_turns。",
   system_changed: "请检查人格或插件是否每轮都在更改系统提示。",
   tool_hash_changed: "请检查每轮提供的工具列表和参数声明是否稳定。",
 };

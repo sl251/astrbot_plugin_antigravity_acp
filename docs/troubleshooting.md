@@ -100,6 +100,16 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 同会话、同模型/档位、人格和工具连续发送两条短文本，核对 `reused`、`history_relation`、`primary_reason`。反复 `history_rewrite` 时检查真实历史编辑、摘要替换和 `_no_save` 临时内容匹配。v0.15.4 对 AstrBot 4.30.x 的 `extra_user_content_parts` 文本与图片恢复临时标记，无法可靠匹配时仍按历史变化处理；`no_identity` 先查宿主会话身份。上游缓存率和 ACP 复用率各有独立口径。见[复用机制](architecture.md#会话历史与防重放)。
 
+带图消息后仅下一轮出现 `history_rewrite` 时，核对出站副本是否删除了说明、压缩或移除了图片，而宿主下一轮又返回原版。单靠 `_no_save` 无法还原被替换的内容。上游可接入[当前用户消息的持久化副本](architecture.md#当前用户消息的持久化副本)。`omitted_messages` 反映本地重放预算，调大 `history_bytes` 不会修复历史摘要差异。
+
+### 频繁出现 history_host_trim
+
+若入站历史恰好等于预期历史的非空、较短后缀，`history_relation=host_trim`。活跃会话仍持有被删前缀，插件会按宿主剩余历史重建。当前对接的 ACP 接口无法按宿主消息边界删除前缀并确认剩余缓存。不要把 `/compact` 当成裁剪接口。插件会保护斜杠命令文本，`context_compaction_*` 仅用于检测同一窗口占用骤降，命中后在本轮及工具回填完成时退役会话。
+
+1. 在「运行监控」核对多轮重建原因。AstrBot 4.30.5 [先按轮数截断，再检查 Token 压缩条件](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/astrbot/core/agent/context/manager.py#L56-L85)。选择 LLM 压缩后，仍需检查 `max_turns` 和 `trim_turns`。
+2. 需要 36 轮硬上限时，按[该版本截断逻辑](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/astrbot/core/agent/context/truncator.py#L119-L127)，第 37 轮触发裁剪。`trim_turns=1` 保留 36 轮，此后每新增一轮就重建。改成 8 或 12 会分别保留 29 或 25 轮，每次丢弃更多旧记忆。若每次只新增一轮且其他条件稳定，中间分别有 7 或 11 轮可复用。缓存命中和用量以实际观测为准。
+3. 若允许更长的上下文，可在该版本关闭轮数硬上限（`max_turns=-1`），核对摘要 Provider 和 Token 阈值。摘要调用有成本，替换历史也可能触发重建。已包含 [AstrBot PR #11978](https://github.com/AstrBotDevs/AstrBot/pull/11978) 的版本请按该版本的摘要设置排查。
+
 <a id="tool_context-after-tool"></a>
 ## 工具成功后报 TOOL_CONTEXT
 
