@@ -281,7 +281,7 @@ def verify_persisted_home(resume_root: Path, slot_id: str) -> Path | None:
         return None
 
 
-def _write_json(path: Path, data: dict, *, strict=False) -> None:
+def _write_bytes(path: Path, raw: bytes, *, strict=False) -> None:
     with _open_dir_nofollow(path.parent) as fd:
         name = path if fd is None else path.name
         temp = path.with_name("." + secrets.token_hex(16) + ".tmp")
@@ -297,8 +297,8 @@ def _write_json(path: Path, data: dict, *, strict=False) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         handle = os.open(temp, flags, 0o600, dir_fd=fd)
         try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, separators=(",", ":"), allow_nan=False)
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
                 written = os.fstat(stream.fileno())
@@ -315,6 +315,18 @@ def _write_json(path: Path, data: dict, *, strict=False) -> None:
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(temp, dir_fd=fd)
+
+
+def _write_json(path: Path, data: dict, *, strict=False) -> None:
+    raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    _write_bytes(path, raw, strict=strict)
+
+
+def _encode_index(records: dict[str, "PersistedSessionRecord"]) -> bytes:
+    return json.dumps({
+        "schema_version": RESUME_SCHEMA_VERSION,
+        "records": {key: record.to_dict() for key, record in records.items()},
+    }, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def ensure_strict_settings(home: Path) -> None:
@@ -654,11 +666,11 @@ class ResumeStore:
             _remove(self.index)
             self._commit({})
 
-    def _commit(self, records):
-        _write_json(self.index, {
-            "schema_version": RESUME_SCHEMA_VERSION,
-            "records": {key: record.to_dict() for key, record in records.items()},
-        })
+    def _commit(self, records, *, encoded: bytes | None = None):
+        raw = _encode_index(records) if encoded is None else encoded
+        if len(raw) > _INDEX_LIMIT:
+            raise ValueError("恢复索引超出最大字节预算。")
+        _write_bytes(self.index, raw)
         self._records, self._revision = records, None
 
     def allocate_slot(self) -> tuple[str, Path, SlotLease]:
@@ -709,7 +721,11 @@ class ResumeStore:
             if record is None:
                 raise ValueError("恢复绑定格式无效。")
             records = self._records.copy()
-            previous = records.pop(record.session_key, None)
+            previous = records.get(record.session_key)
+            if (previous is not None and previous.slot_id != record.slot_id
+                    and previous.updated_at >= record.updated_at):
+                raise ValueError("存在更新的恢复绑定，拒绝用过期检查点覆盖。")
+            records.pop(record.session_key, None)
             if any(item.slot_id == record.slot_id for item in records.values()):
                 raise ValueError("恢复槽位已绑定。")
             records[record.session_key] = record
@@ -727,12 +743,26 @@ class ResumeStore:
 
             if previous and previous.slot_id != record.slot_id and not reserve(previous.slot_id):
                 raise ValueError("旧槽位正在使用，不能覆盖绑定。")
-            for item in sorted(records.values(), key=lambda item: item.updated_at):
+            ordered = sorted(records.values(), key=lambda item: item.updated_at)
+            for item in ordered:
                 if len(records) <= self.max_slots:
                     break
                 if item.slot_id != record.slot_id and reserve(item.slot_id):
                     del records[item.session_key]
-            self._commit(records)
+            # 先按数量再按实际序列化字节预算执行 LRU 淘汰，确保写入后仍可被完整读回。
+            encoded = _encode_index(records)
+            if len(encoded) > _INDEX_LIMIT:
+                for item in ordered:
+                    if item.session_key not in records or item.slot_id == record.slot_id:
+                        continue
+                    if reserve(item.slot_id):
+                        del records[item.session_key]
+                        encoded = _encode_index(records)
+                        if len(encoded) <= _INDEX_LIMIT:
+                            break
+            if len(encoded) > _INDEX_LIMIT:
+                raise ValueError("恢复索引超出最大字节预算，拒绝写入。")
+            self._commit(records, encoded=encoded)
             for slot in evicted:
                 _remove(self.root / slot)
             return evicted

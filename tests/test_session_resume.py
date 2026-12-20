@@ -1547,3 +1547,140 @@ finally:
             await provider.terminate()
             self.assertIsNone(runtime.resume_store.get(digest([run_id, None])))
             self.assertIsNotNone(runtime.resume_store.get(stable_key))
+
+    async def test_persistent_cleanup_failure_preserves_replay_barriers(self):
+        for resume in (True, False):
+            with self.subTest(resume=resume):
+                if resume:
+                    await self.suspend()
+                runtime = self.runtime()
+                error = AgyError("REGION", "地区受限", no_retry=True, no_fallback=True)
+                method = "resume_session" if resume else "new_session"
+                triggered = False
+                cleanup_failures = 0
+                original_close = Session.close_unlocked
+
+                async def trigger_error(*args, **kwargs):
+                    nonlocal triggered
+                    triggered = True
+                    raise error
+
+                async def fail_after_error(session):
+                    nonlocal cleanup_failures
+                    if triggered:
+                        cleanup_failures += 1
+                        raise PermissionError("模拟持续清理失败")
+                    await original_close(session)
+
+                with (patch.object(AcpClient, method, side_effect=trigger_error),
+                      patch.object(Session, "close_unlocked", fail_after_error),
+                      self.assertRaises(AgyError) as caught):
+                    await self.turn(runtime, request(self.history) if resume else request())
+                self.assertGreaterEqual(cleanup_failures, 2)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(caught.exception.code, "REGION")
+                self.assertTrue(caught.exception.no_retry and caught.exception.no_fallback)
+                # 测试收尾时已恢复原 close_unlocked，确保后台任务与目录完整清理。
+                await runtime.close()
+
+    async def test_delayed_clean_save_does_not_overwrite_newer_binding(self):
+        rt_a = self.runtime()
+        rt_b = self.runtime()
+        sess_a = await self.turn(rt_a)
+        old_record = sess_a.resume_pending_record
+        self.assertIsNotNone(old_record)
+        slot_a = old_record.slot_id
+        home_a = sess_a.home
+
+        # 实例 B 完成更新一轮并正常关闭，写入更新的 slot_b。
+        sess_b = await self.turn(rt_b)
+        self.assertIsNotNone(sess_b.resume_pending_record)
+        newer_time = old_record.updated_at + 10.0
+        sess_b.resume_pending_record = replace(
+            sess_b.resume_pending_record,
+            updated_at=newer_time,
+            expires_at=newer_time + RESUME_TTL_SECONDS,
+        )
+        slot_b = sess_b.resume_pending_record.slot_id
+        home_b = sess_b.home
+        self.assertNotEqual(slot_a, slot_b)
+        await rt_b.close()
+
+        # 实例 A 随后延迟正常关闭，尝试保存较旧检查点，必须被拒绝且不误删 slot_b。
+        await rt_a.close()
+        stored = rt_b.resume_store.get(KEY)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.slot_id, slot_b)
+        self.assertTrue(home_b.exists())
+        self.assertFalse(home_a.exists())
+
+    def test_index_byte_budget_evicts_lru_and_rejects_oversized_write(self):
+        store = ResumeStore(self.root / "budget", max_slots=16)
+
+        def make_entry(tag: str, updated_at: float):
+            slot, home, lease = store.allocate_slot()
+            lease.release()
+            record = PersistedSessionRecord.from_dict({
+                "schema_version": session_resume.RESUME_SCHEMA_VERSION,
+                "slot_id": slot,
+                "acp_session_id": f"sess-{tag}",
+                "session_key": digest(["key", tag]),
+                "provider_id_hash": digest("p"),
+                "instance_identity": "inst",
+                "auth_epoch": "a" * 32,
+                "auth_bridge": False,
+                "cli_identity": ["fake", 1, 2, 3, 4, 5],
+                "cli_version": "1.6.1",
+                "tier_id": "free",
+                "policy_fingerprint": digest("pol"),
+                "system_hash": digest("sys"),
+                "system_structured": False,
+                "agents_md_hash": digest("agents"),
+                "model": "gemini-test",
+                "effort": "high",
+                "tool_hash": "",
+                "allow_builtins": False,
+                "read_allowed": False,
+                "search_allowed": False,
+                "has_mcp": False,
+                "had_transient": False,
+                "turn_counter": 1,
+                "host_expected": [digest(f"h-{tag}-{i}") for i in range(4)],
+                "sent_window_hashes": [digest(f"w-{tag}-{i}") for i in range(4)],
+                "sent_window_omitted": 0,
+                "sent_window_hash": digest("win"),
+                "created_at": updated_at,
+                "updated_at": updated_at,
+                "expires_at": updated_at + RESUME_TTL_SECONDS,
+            })
+            self.assertIsNotNone(record)
+            return record, home
+
+        r1, h1 = make_entry("one", 100.0)
+        r2, h2 = make_entry("two", 200.0)
+        r3, h3 = make_entry("three", 300.0)
+        two_bytes = len(session_resume._encode_index({r1.session_key: r1, r2.session_key: r2}))
+        three_bytes = len(session_resume._encode_index({
+            r1.session_key: r1, r2.session_key: r2, r3.session_key: r3,
+        }))
+        self.assertGreater(three_bytes, two_bytes)
+
+        with patch.object(session_resume, "_INDEX_LIMIT", two_bytes + 64):
+            store.save(r1)
+            store.save(r2)
+            evicted = store.save(r3)
+            self.assertEqual(evicted, [r1.slot_id])
+            self.assertFalse(h1.exists())
+            self.assertTrue(h2.exists() and h3.exists())
+            self.assertLessEqual(store.index.stat().st_size, two_bytes + 64)
+            reloaded = ResumeStore(self.root / "budget", max_slots=16)
+            self.assertIsNone(reloaded.get(r1.session_key))
+            self.assertIsNotNone(reloaded.get(r2.session_key))
+            self.assertIsNotNone(reloaded.get(r3.session_key))
+
+            # 若其他旧槽位受保护导致无法淘汰至预算内，应拒绝写入且保留既有有效索引。
+            r4, _ = make_entry("four", 400.0)
+            before = store.index.read_bytes()
+            with self.assertRaises(ValueError):
+                store.save(r4, protected_slots={r2.slot_id, r3.slot_id})
+            self.assertEqual(store.index.read_bytes(), before)

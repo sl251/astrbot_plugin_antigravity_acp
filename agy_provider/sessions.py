@@ -172,19 +172,19 @@ class Session:
         try:
             try:
                 if self._resume_store and self.persisted_slot_id and self.persist_on_close and record:
-                    saved = await asyncio.to_thread(self._save_home, record)
+                    saved = await _run_disk(self._save_home, record)
             except Exception:
                 logger.warning("AGY 隔离会话清理或保存失败，已放弃恢复。")
             finally:
                 # 保存期间登录切换也可撤销记录。
                 if not saved or not self.persist_on_close or self.resume_pending_record is not record:
                     self.clear_checkpoint()
-                    await asyncio.to_thread(
+                    await _run_disk(
                         self._destroy_home, record, slot_id=slot_id, resume_key=resume_key,
                     )
         finally:
             if self.slot_lease:
-                await asyncio.to_thread(self.slot_lease.release)
+                await _run_disk(self.slot_lease.release)
                 self.slot_lease = None
         self.persisted_slot_id = self.resume_key = self.resume_epoch = None
         self.resume_created_at = None
@@ -268,6 +268,24 @@ class Session:
 BACKGROUND_RUNTIMES = set()
 
 
+async def _run_disk(fn, *args, **kwargs):
+    return await _join_owned(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
+
+
+def _preserves_error(exc: BaseException | None) -> bool:
+    return exc is not None and (
+        not isinstance(exc, Exception)
+        or (
+            isinstance(exc, AgyError)
+            and (
+                exc.code in {"AUTH", "POLICY", "REGION", "CLI_CHANGED", "CLOSED"}
+                or exc.no_retry
+                or exc.no_fallback
+            )
+        )
+    )
+
+
 def _resume_key(key):
     # 宿主入口已传入摘要，独立调用方传入的其他键也必须脱敏。
     return key if is_sha256_hex(key) else digest(key)
@@ -346,7 +364,7 @@ class Runtime:
                     and not is_resume_disabled_for_data_root(self.auth_data_root))
 
     async def _run_disk(self, fn, *args, **kwargs):
-        return await _join_owned(asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs)))
+        return await _run_disk(fn, *args, **kwargs)
 
     async def _maintain_resume(self, purge):
         action = self.resume_store.purge_all if purge else self.resume_store.prune_expired
@@ -724,15 +742,19 @@ class Runtime:
                 session.temporary = temporary
         except TimeoutError:
             raise AgyError("BUSY", "等待 AGY 会话超时，请稍后再试。") from None
+        body_exc: BaseException | None = None
         try:
             yield session
-        except BaseException:
+        except BaseException as exc:
+            body_exc = exc
             session.clear_checkpoint()
             raise
         finally:
+            pending_record = session.resume_pending_record
             slot_id = session.persisted_slot_id or (
-                session.resume_pending_record.slot_id if session.resume_pending_record else None
+                pending_record.slot_id if pending_record else None
             )
+            slot_updated_at = pending_record.updated_at if pending_record else None
             release_task = asyncio.create_task(self._release(key, session, temporary))
             cancelled = None
             while not release_task.done():
@@ -746,11 +768,18 @@ class Runtime:
                     break
             try:
                 release_task.result()
+            except Exception:
+                if _preserves_error(body_exc) or cancelled is not None:
+                    logger.warning("AGY 租约释放清理失败，已保留原始异常。")
+                else:
+                    raise
             finally:
                 if cancelled is not None:
                     session.clear_checkpoint()
                     if slot_id and session.persistable:
-                        await self.discard_persisted(key, session=session, slot_id=slot_id)
+                        await self.discard_persisted(
+                            key, session=session, slot_id=slot_id, max_updated_at=slot_updated_at,
+                        )
                     raise cancelled
 
     async def open(
@@ -984,12 +1013,7 @@ class Runtime:
                 self._remember_models(catalog(result), info.identity)
                 return decision, result
             except BaseException as exc:
-                should_reraise = not isinstance(exc, Exception) or (
-                    isinstance(exc, AgyError) and (
-                        exc.code in {"AUTH", "POLICY", "REGION", "CLI_CHANGED", "CLOSED"}
-                        or exc.no_retry or exc.no_fallback
-                    )
-                )
+                should_reraise = _preserves_error(exc)
                 try:
                     await session.close_unlocked()
                 except Exception:
