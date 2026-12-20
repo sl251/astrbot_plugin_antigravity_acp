@@ -450,6 +450,7 @@ def normalize(
     tools: bool = False,
     images: bool = False,
     continuation: bool = False,
+    persisted_user_content: str | list | None = None,
     trusted_parts=None,
     reuse_mode: str = "strict",
 ) -> ConversationInput:
@@ -516,7 +517,11 @@ def normalize(
     parts = extra_parts
     if prompt is None and contexts:
         parts = contexts[-1].get("content") if contexts[-1].get("role") == "user" else None
-    if not continuation and isinstance(parts, list) and any(is_temporary(p) for p in parts):
+    if not continuation and persisted_user_content is not None:
+        # Already a complete historical user message. Never merge wire extras into it.
+        saved = {"role": "user", "content": normalized_content(persisted_user_content)}
+        persisted_user = (len(messages) - 1, digest(_history_entry(saved)))
+    elif not continuation and isinstance(parts, list) and any(is_temporary(p) for p in parts):
         kept = [part for part in parts if not is_temporary(part)]
         saved = {"role": "user", "content": _user_content(prompt, kept, images=images)}
         persisted_user = (len(messages) - 1, digest(_history_entry(saved)))

@@ -29,6 +29,26 @@ flowchart LR
 - [context_usage.py](../agy_provider/context_usage.py) 用同一窗口的有效 `used/size` 判断疑似压缩，配置阈值命中后在本轮及工具回填完成后退休。上下文占用与计费 usage 各有独立来源。
 - Provider 在可见正文、内置工具已记为使用、工具交接或工具结果续轮后失败时标记 `no_retry` 和 `no_fallback`。[host_compat.py](../agy_provider/host_compat.py) 包装受支持的 runner，阻止后续 fallback Provider 被调用。仅思考/进度且未交接、未执行工具的失败可保留宿主显式 fallback 资格。
 
+### 当前用户消息的持久化副本
+
+可信宿主扩展若只在出站副本裁剪说明、缩图、调序或移除图片，可检查 `getattr(provider, "agy_persisted_user_version", None) == 1`，在投影前独立复制**下一轮历史会返回的完整当前用户消息**。仅对有稳定身份的普通用户首调，将副本作为 `text_chat` 或 `text_chat_stream` 的独立关键字参数 `agy_persisted_user` 传入。原有 `contexts`、`prompt` 和附件仍传出站版本。集成方应在调用目标 Provider 时传参，避免写入宿主历史、其他 Provider 的请求或用户可控的消息字段。
+
+```python
+agy_persisted_user = {
+    "role": "user",
+    "content": [
+        {"type": "text", "text": saved_text},
+        {"type": "image_url", "image_url": {"url": original_data_url}},
+    ],
+}
+```
+
+- 仅收普通字典，顶层只有 `role` 和 `content`。`content` 可以是字符串或 1–128 个普通字典组成的列表。除上例两种块外，还支持 `{"type":"image","mimeType":"image/jpeg","data":原始Base64字符串}`。`image_url` 内可有 `id`（空值或至多 4096 字符的字符串，忽略）。保留原文、分块和图片顺序。纯文本块按历史规则直接拼接，有图时保留文本块边界。
+- 各块可带布尔 `_no_save`，明确为 `true` 的块在去重前剔除。副本须含所有持久化附加内容，序列化会丢私有标记时，调用方先去掉临时块。不会再合并 `prompt`、`extra_user_content_parts` 或 `image_urls`。缺省、结构无效、剔除后仅剩空白、超限或图片校验失败时整份忽略，沿用出站消息的临时块恢复和 `_no_save` 逻辑。
+- 保留文本总量上限为 `history_bytes` 个 UTF-8 字节。图片需启用，去重前最多 `image_max_count` 张，重复图片和 HTTP(S) 引用均计数。PNG/JPEG 可用 base64 data URL 或 `image` 块，合计解码字节受 `image_max_bytes` 限制。`data:` URL 的 MIME 必须小写且不带额外参数，例如 `data:image/png;base64,...`。HTTP(S) URL 最长 8192 字符，仅核验语法并查同会话指纹，禁止 DNS 和下载。拒绝本地路径、文件 URL、`historical_image` 和外部散列。
+- 在总超时预算内优先复用同会话已验证的来源指纹。未命中时，近期历史图（`keep_recent_image_turns > 0`）须通过含像素上限的完整校验，按清理 JPEG 尾部或 PNG 辅助块后的规范图片块计算身份。关闭近期回放时，未命中的内嵌图与下轮历史一样，只解码 base64 前缀识别签名，按原编码计算摘要，无法识别则使用来源摘要。即使数据损坏也只产生不可发送的历史占位，不解压、不校验像素、不写入图片缓存。未命中的远程引用使用来源摘要。临时校验缓存不会写回实例。若下轮又改写历史、来源变化、缓存淘汰或实际加载降级，仍可能严格重建。
+- `normalize()` 仅将副本转为 `persisted_user=(当前用户下标, 消息摘要)`。正常工具交接沿用首调下标，工具续轮、迟到结果和无工具收尾不接收新副本。仅成功终态替换 `host_expected` 对应项。副本不参与实际发送、`sent_window`、当轮复用判定、请求去重、工具授权或监控。原生会话只见过出站内容，复用不会补发被移除的图片。真实历史重建仍以届时宿主传入的内容为准。
+
 ### 无工具收尾与超时恢复
 
 普通 MCP 续轮通过 `ToolTurn.accept()` 审计调用和结果，然后继续同一个 ACP prompt。隔离的两条无工具路径由 `chat_events()` 分派。

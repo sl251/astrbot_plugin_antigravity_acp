@@ -10,7 +10,7 @@ from .config import VALID_THOUGHT_LEVELS
 from .errors import AgyError
 from .failure_guard import ProbeLease
 from .host_compat import max_steps_notice
-from .media import DeferredHistory, prepare_media
+from .media import DeferredHistory, prepare_media, prepare_persisted_user
 from .messages import (
     ConversationInput,
     digest,
@@ -388,6 +388,13 @@ async def prepare_host_turn(
             continuation = True
             raise AgyError("TOOL_HISTORY", "工具图片消息未通过原始格式校验。")
         continuation = tail is not None or continuation
+        saved_content = None
+        hint = kwargs.get("agy_persisted_user")
+        if hint is not None and key and not continuation and final_notice is None and not owns_existing_turn:
+            saved_content = await await_or_abort(
+                prepare_persisted_user(hint, provider.settings, provider.image_fingerprints, key),
+                signal,
+            )
         request = provider._normalize_host_turn(
             raw_contexts,
             prompt,
@@ -397,6 +404,7 @@ async def prepare_host_turn(
             tools=tools_allowed_in_history,
             images=provider.settings.enable_images,
             continuation=continuation,
+            persisted_user_content=saved_content,
             trusted_parts=kwargs.get("agy_context_parts"),
             reuse_mode=provider.settings.session_reuse_mode,
         )

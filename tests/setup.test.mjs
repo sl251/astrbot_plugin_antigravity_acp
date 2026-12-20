@@ -487,8 +487,14 @@ test("reuse hint shows only a recurring primary reason and never renders raw cau
   summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
   ui.api.renderMonitor(data);
   assert.match(hint().textContent, /5 次会话重建中，3 次主因是空闲超时回收.*调高/);
+  summary.rebuild_summary = {total: 5, count: 2, reason: "history_host_trim"};
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /2 次主因是宿主裁剪历史.*需要重建.*max_turns.*trim_turns/);
   ui.get("language-select").value = "en-US";
   ui.get("language-select").onchange();
+  ui.api.renderMonitor(data);
+  assert.match(hint().textContent, /2 of 5.*requires a session rebuild.*max_turns.*trim_turns/);
+  summary.rebuild_summary = {total: 5, count: 3, reason: "idle_expired"};
   ui.api.renderMonitor(data);
   assert.match(hint().textContent, /3 of 5.*increasing the idle timeout/);
   for (const [count, reason] of [[1, "pool_evicted"], [6, "idle_expired"], [3, "private-unknown"]]) {

@@ -70,6 +70,7 @@ def configure(settings: Settings) -> None:
 
 class AgyProvider(Provider):
     agy_plugin_owner = OWNER
+    agy_persisted_user_version = 1
 
     def __init__(self, provider_config: dict, provider_settings: dict):
         super().__init__(provider_config, provider_settings)
