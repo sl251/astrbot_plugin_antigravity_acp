@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1613,6 +1614,161 @@ finally:
             self.assertEqual(session.resume_clean, delivered)
             await runtime.close()
             self.assertEqual(runtime.resume_store.get(KEY) is not None, delivered)
+
+    def stream_provider(self, **settings):
+        self.enterContext(patch.dict(sys.modules, _load_provider_module(self.root)))
+        sys.modules.pop("agy_provider.provider", None)
+        module = importlib.import_module("agy_provider.provider")
+        self.addCleanup(module.configure, Settings())
+        module.configure(replace(self.settings, **settings))
+        provider = module.AgyProvider(
+            {"id": "provider", "model": "gemini-test", "agy_history_id": "a" * 32}, {},
+        )
+        self.addAsyncCleanup(provider.terminate)
+        return provider
+
+    async def runner_step(self, provider, **kwargs):
+        # AstrBot 4.30 的每一步在首个非 chunk 帧处退出，不再请求下一帧。
+        async with asyncio.timeout(10), aclosing(provider.text_chat_stream(
+            session_id="宿主会话", conversation_id="对话编号", **kwargs,
+        )) as stream:
+            async for response in stream:
+                if not response.is_chunk:
+                    break
+            else:
+                self.fail("缺少最终帧")
+        return response
+
+    async def test_stream_final_close_checkpoints_and_resumes(self):
+        provider = self.stream_provider()
+        runtime = provider.runtime
+        with patch.object(runtime, "checkpoint_resumable", wraps=runtime.checkpoint_resumable) as checkpoint:
+            final = await self.runner_step(provider, prompt="合成输入", abort_signal=asyncio.Event())
+            self.assertEqual(final.completion_text, "reply:1")
+            checkpoint.assert_called_once_with(runtime.sessions[KEY], KEY, provider.provider_id)
+        self.assertFalse(runtime.active_leases or runtime.entry_locks)
+        self.assertTrue(runtime.sessions[KEY].resume_clean)
+        await provider.terminate()
+        self.assertIsNotNone(runtime.resume_store.get(KEY))
+
+        restarted = type(provider)(provider.provider_config, {})
+        self.addAsyncCleanup(restarted.terminate)
+        await self.runner_step(restarted, contexts=self.history, prompt="追问", abort_signal=asyncio.Event())
+        self.assertEqual(len(self.events("resume")), 1)
+        self.assertEqual(len(self.events("new")), 1)
+        self.assertTrue(restarted.runtime.telemetry.history[-1]["reused"])
+        self.assertFalse(self.events("prompt")[-1]["replay"])
+
+    async def test_stream_tool_handoff_checkpoints_only_after_final_close(self):
+        # 工具夹具模拟 100k -> 20k 用量下降，本例不触发上游压缩退役。
+        provider = self.stream_provider(context_compaction_min_peak=200000)
+        runtime = provider.runtime
+        self.enterContext(patch("agy_provider.sessions.launch_args", return_value=[
+            sys.executable, str(FIXTURE.with_name("fake_tool_cli.py")), "--lazy-no-args", "lookup",
+        ]))
+        kwargs = dict(abort_signal=asyncio.Event(), func_tool=SimpleNamespace(tools=[_tool("lookup")]))
+        history = [message("user", "合成输入")]
+        with patch.object(runtime, "checkpoint_resumable", wraps=runtime.checkpoint_resumable) as checkpoint:
+            handoff = await self.runner_step(provider, contexts=history, **kwargs)
+            self.assertEqual(handoff.tools_call_name, ["lookup"])
+            checkpoint.assert_not_called()
+            turn = runtime.turns[KEY]
+            self.assertFalse(turn.done_delivered.is_set())
+            call_id = handoff.tools_call_ids[0]
+            history.extend([
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": call_id, "function": {"name": "lookup", "arguments": {}},
+                }]},
+                {"role": "tool", "tool_call_id": call_id, "content": "合成结果"},
+            ])
+            final = await self.runner_step(provider, contexts=history, **kwargs)
+            self.assertEqual(final.completion_text, "合成结果")
+            self.assertTrue(turn.done_delivered.is_set())
+            checkpoint.assert_called_once_with(runtime.sessions[KEY], KEY, provider.provider_id)
+        self.assertTrue(turn.task.done() and turn.watcher.done())
+        self.assertFalse(runtime.turns or runtime.active_leases or runtime.entry_locks)
+        await provider.terminate()
+        self.assertIsNotNone(runtime.resume_store.get(KEY))
+
+    async def test_stream_interrupted_delivery_never_checkpoints(self):
+        provider = self.stream_provider()
+        runtime = provider.runtime
+        checkpoint = self.enterContext(patch.object(
+            runtime, "checkpoint_resumable", wraps=runtime.checkpoint_resumable,
+        ))
+        for mode in ("chunk", "abort", "throw", "cancel"):
+            with self.subTest(mode=mode):
+                signal = asyncio.Event()
+                stream = provider.text_chat_stream(
+                    prompt="合成输入", session_id="宿主会话", conversation_id="对话编号",
+                    abort_signal=signal,
+                )
+                async with asyncio.timeout(10), aclosing(stream):
+                    async for response in stream:
+                        if mode == "chunk" or not response.is_chunk:
+                            break
+                    else:
+                        self.fail("缺少预期的响应帧")
+                    self.assertEqual(response.is_chunk, mode == "chunk")
+                    if mode == "abort":
+                        signal.set()
+                    elif mode == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await stream.athrow(asyncio.CancelledError())
+                    elif mode == "throw":
+                        with self.assertRaises(AgyError):
+                            await stream.athrow(AgyError("UPSTREAM", "合成异常"))
+                checkpoint.assert_not_called()
+                self.assertFalse(runtime.active_leases or runtime.entry_locks)
+                self.assertFalse(any(s.resume_clean for s in runtime.sessions.values()))
+        await provider.terminate()
+        self.assertIsNone(runtime.resume_store.get(KEY))
+        self.assertFalse(list(runtime.resume_root.glob("slot-*")))
+
+    async def test_stream_final_construction_failure_does_not_ack_queued_done(self):
+        provider = self.stream_provider()
+        runtime = provider.runtime
+        module = sys.modules["agy_provider.provider"]
+        response_type = module.LLMResponse
+        turn = None
+
+        def fail_final(**kwargs):
+            nonlocal turn
+            if not kwargs["is_chunk"]:
+                turn = runtime.turns[KEY]
+                raise RuntimeError("合成构造错误")
+            return response_type(**kwargs)
+
+        with patch.object(module, "LLMResponse", fail_final), self.assertRaises(AgyError) as error:
+            await self.runner_step(
+                provider, prompt="合成输入", abort_signal=asyncio.Event(),
+                func_tool=SimpleNamespace(tools=[_tool("lookup")]),
+            )
+        self.assertTrue(error.exception.no_retry and error.exception.no_fallback)
+        self.assertFalse(turn.done_delivered.is_set())
+        self.assertTrue(turn.task.done() and turn.watcher.done())
+        self.assertFalse(runtime.turns or runtime.active_leases or runtime.entry_locks)
+        await provider.terminate()
+        self.assertIsNone(runtime.resume_store.get(KEY))
+
+    async def test_stream_abort_during_done_cleanup_prevents_checkpoint(self):
+        provider = self.stream_provider()
+        runtime = provider.runtime
+        signal = asyncio.Event()
+
+        async def events(client, prompt, broker):
+            yield Event("text", "合成输出")
+            yield Event("done", result={"stopReason": "end_turn"})
+            signal.set()
+
+        with (patch("agy_provider.sessions.tool_events", events),
+              patch.object(runtime, "checkpoint_resumable", wraps=runtime.checkpoint_resumable) as checkpoint,
+              self.assertRaises(asyncio.CancelledError)):
+            await self.runner_step(provider, prompt="合成输入", abort_signal=signal)
+        checkpoint.assert_not_called()
+        self.assertFalse(runtime.active_leases or runtime.entry_locks)
+        await provider.terminate()
+        self.assertIsNone(runtime.resume_store.get(KEY))
 
     async def test_native_run_chat_requires_stable_conversation(self):
         with patch.dict(sys.modules, _load_provider_module(self.root)):
