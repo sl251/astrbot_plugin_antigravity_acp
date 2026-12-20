@@ -447,7 +447,7 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_and_shutdown_block_queued_prompt_at_write_lock(self):
         self.use_echo_cli()
         write = AcpClient._write
-        for shutdown in (False, True):
+        for reason in ("login", "shutdown", "stale"):
             runtime = Runtime(Settings(auth_bridge=False), self.root)
             self.addAsyncCleanup(runtime.close)
             waiting = asyncio.Event()
@@ -463,15 +463,20 @@ class SessionReuseTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(waiting.wait(), 5)
                 client = runtime.sessions["sess-1"].client
                 try:
-                    if shutdown:
+                    if reason == "shutdown":
                         runtime.stopped = True
+                    elif reason == "stale":
+                        client.reusable = False
+                        client.stderr_diagnostics.append(("NETWORK", "session/prompt"))
                     else:
                         runtime.invalidate_auth()
                 finally:
                     client.write_lock.release()
                 with self.assertRaises(AgyError) as caught:
                     await task
-                self.assertEqual(caught.exception.code, "CLOSED" if shutdown else "AUTH")
+                self.assertEqual(caught.exception.code, "AUTH" if reason == "login" else "CLOSED")
+                if reason != "shutdown":
+                    self.assertTrue(caught.exception.no_retry)
                 self.assertFalse(client.prompt_sent)
                 self.assertIsNone(client.pre_prompt_guard)
                 self.assertFalse(runtime.sessions)

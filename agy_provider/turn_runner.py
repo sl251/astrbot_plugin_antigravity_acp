@@ -571,7 +571,8 @@ async def run_stream_turn(
                 if runtime.stopped:
                     raise AgyError("CLOSED", "插件已停用或重新加载。")
                 if session.retire_on_release or not state.client.reusable:
-                    raise AgyError("TRANSPORT", "AGY 会话已失效，无法继续发送。", no_retry=True)
+                    # 本地撤销不能被同时到达的 CLI stderr 重分类为可重试的网络故障。
+                    raise AgyError("CLOSED", "AGY 会话已失效，无法继续发送。", no_retry=True)
 
             state.client.pre_prompt_guard = check_prompt_ready
             turn = hooks.tool_events(session.client, state.prompt, session.broker)
