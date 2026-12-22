@@ -3,9 +3,9 @@
 > 历史候选构建与离线证据（#30 / #32）。源码、测试和日志路径对应当时工作区；当前验证按[测试规范](testing.md)，#31 状态见[索引](plan-status.md)。
 
 - **执行角色**：Hydrogen（`gemini-4-hydrogen-xhigh`），仅执行离线测试、类型检查与前端候选构建；未修改产品源码（`agy_provider/**`、`main.py`、业务 `frontend/src/**`、`vite.config.ts`、`package.json` 依赖版本、`LICENSES/**`、`tools/check_sensitive.py`）。
-- **任务根与工作树**：`/root/hermes-workspace/acp-30-32-2026-11-24/candidate`
+- **任务根与工作树**：独立本地审计工作区（具体路径省略）。
 - **基线与候选提交**：
-  - 原始未修复基线：`0a393de2ff88a8972cbe4849705548d79fbe43ae`（离线对照副本位于 `/root/.hermes/cache/scratch/acp-30-32-2026-11-24/baseline-source`）
+  - 原始未修复基线：`0a393de2ff88a8972cbe4849705548d79fbe43ae`（独立离线对照副本）
   - 后端集成父提交：`d11b7a2`（`d11b7a2276419d16e02de402d4bf344611e5`）
   - 当前候选 `HEAD`：`0e69c8fae5b379ba1fac49013b217c2d548643cd`（分支 `fix/acp-30-32-20261124`，领先 `origin/main` 2 个提交，另含工作区未提交的 Neon 修复、新增测试用例、锁文件、构建产物与 QA 报告）
 - **环境说明**：Python `3.11.2`（`tenacity` 未安装，host runner AST 接缝使用测试内嵌重试桩）、Node `v26.12.1`、npm `11.20.0`（注意 `.github/workflows/test.yml` 使用 Node 22）。未执行任何实机 CLI、真实 AstrBot、浏览器/Playwright/截图、SSH/Docker/QQ 或 OAuth 凭据读取。

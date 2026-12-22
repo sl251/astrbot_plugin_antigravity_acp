@@ -17,17 +17,17 @@
 
 ## 1. 背景与实测证据
 
-插件将官方 Antigravity CLI（agy）封装为 AstrBot LLM provider，服务 QQ 机器人“小鱼”。线上运行于腾讯云上海容器，目录名 `astrbot_plugin_antigravity_acp`，用户确认与本仓库逐字节一致。已有“21 小时烧光一周额度”的反馈，作者已承诺优化会话复用、提高缓存命中。本版目标是减少重复输入与无效请求，并让每轮成本可解释。
+插件将官方 Antigravity CLI（agy）封装为 AstrBot LLM provider，服务 QQ 机器人。线上运行于 Linux Docker 容器，目录名 `astrbot_plugin_antigravity_acp`，用户确认与本仓库逐字节一致。已有“21 小时烧光一周额度”的反馈，作者已承诺优化会话复用、提高缓存命中。本版目标是减少重复输入与无效请求，并让每轮成本可解释。
 
-以下为用户提供的实测事实，原样引用；本次没有重新执行线上查询或 AGY 生成：
+以下为用户提供的实测事实（私有标识已脱敏）；本次没有重新执行线上查询或 AGY 生成：
 
 | 来源 | 实测证据 | 可得结论 |
 | --- | --- | --- |
-| 线上 AstrBot `data_v4.db`，`provider_stats` 的 `agy_probe` 行 | `token_input_other`：33,946 / 36,162 / 36,499 / 40,679 / 40,740；`token_input_cached` **全部为 0**；`token_output` 17–46 | 这些样本每轮 3.4–4 万 input，缓存一次都没命中；输出短不能说明请求便宜 |
+| 线上 AstrBot `data_v4.db`，`provider_stats` 中对应 ACP 实例的记录 | `token_input_other`：33,946 / 36,162 / 36,499 / 40,679 / 40,740；`token_input_cached` **全部为 0**；`token_output` 17–46 | 这些样本每轮 3.4–4 万 input，缓存一次都没命中；输出短不能说明请求便宜 |
 | 本机 `agy -p "只回复:ok" --output-format json` | 默认 agent（全部内置工具）：`input_tokens 10861`、`output 32`；自定义 agent `tools: []` + `excludeDefaultComponents: true`：`input_tokens 405`；同一会话第二轮：`input 13152 / cache_read 8807`，约 67% 命中 | 工具模式将底座从 405 抬到 10,861；真正复用时缓存可以生效。这是指定实验的底座数，不是所有 ACP 请求的固定收费 |
 | headless 日志统计 | 一个 272 字符会话日志中，`streamGenerateContent` 共 286 次，其中 113 次为 `Monitor sir_flash_lite`；每个工具步骤触发安全评估，无法用配置关闭 | 工具步骤有不可忽略的内部调用放大；调用次数不能直接换算成主模型 token 或额度 |
 | 线上 `data/config/astrbot_plugin_antigravity_acp_config.json` | `enable_tools: true`、`history_bytes: 160000`、`idle_ttl: 600`、`max_sessions: 4`、`max_concurrent: 2`、`thought_level: low`；模型 `gemini-3.8-flash` | 大重放预算、工具路径、回收策略需要一起检查；低思考档位没有解决输入成本 |
-| 线上错误与回落记录 | 曾出现 `AgyError("EMPTY")` 后回落 `newapi/glm-5.2`；失败的 agy 请求同样消耗 input tokens | 必须记录失败成本，抑制对同一失败请求的重复调用；回落并不退还前一次消耗 |
+| 线上错误与回落记录 | 曾出现 `AgyError("EMPTY")` 后回落至另一 provider（GLM-5.2）；失败的 agy 请求同样消耗 input tokens | 必须记录失败成本，抑制对同一失败请求的重复调用；回落并不退还前一次消耗 |
 
 ## 2. 根因分析
 
@@ -121,7 +121,7 @@ with session_key_lock:
 
 **配置与 schema**：新增 `session_reuse_mode`，string，`strict|structured`，默认 `strict`；description：“会话复用模式”，hint：“structured 仅用于已接入可信上下文分层的宿主；未知 system 变化仍重建，禁止忽略人格与权限变化。”对既有无分层请求，structured 也回到严格比较。仅开启开关不会自动解析记忆插件。
 
-**风险/回滚/怎么验**：分层可能改变指令优先级或保留过时事实，必须通过来源契约和语义测试再给“小鱼”开启。默认 strict；异常时切 strict 并清理本插件运行会话，保留日志。验收比较 native session ID/home 创建次数、实际第二轮 prompt、宿主答案回传后的 expected；不能只测布尔函数。需覆盖记忆撤回、人设修改、工具执行中 revision 变化与跨会话隔离。
+**风险/回滚/怎么验**：分层可能改变指令优先级或保留过时事实，必须通过来源契约和语义测试再给生产实例开启。默认 strict；异常时切 strict 并清理本插件运行会话，保留日志。验收比较 native session ID/home 创建次数、实际第二轮 prompt、宿主答案回传后的 expected；不能只测布尔函数。需覆盖记忆撤回、人设修改、工具执行中 revision 变化与跨会话隔离。
 
 ### B. 双重历史预算与明确裁剪策略（高收益，中风险）
 
@@ -233,7 +233,7 @@ def record_failure(scope, fingerprint, code, *, origin_turn_id, retry_after=None
 1. 新安装：history_bytes=32768、history_tokens=6000、system_bytes=160000；enable_tools 仍 false；reuse strict；成本日志启用。
 2. 升级：保留已有 history_bytes 和 enable_tools，不猜 160000 是默认还是用户有意设置。新增 history_tokens 缺省取 6000，因此旧 history_bytes=160000 下仍会受到新 token 预算限制，启动日志/向导必须明确告知这是行为变化，而非“完全不变”。
 3. 向导提供明确的“应用推荐预算”操作，显示旧/新值，仅把 history_bytes 改为 32768、history_tokens 改为 6000；通过宿主正常保存接口持久化。无法区分框架补齐值与原始文件值时，展示有效值即可，不推断用户意图。
-4. “小鱼”上线清单：备份部署配置；采用推荐预算；按人格创建/选择 chat 与 tools 实例；保持模型 gemini-3.8-flash、thought_level=low；接好可信动态上下文来源后才开 structured；重载并用 `/agy cost` 确认有效值。此清单是下一版部署步骤，本次不执行。
+4. 生产实例上线清单：备份部署配置；采用推荐预算；按人格创建/选择 chat 与 tools 实例；保持模型 gemini-3.8-flash、thought_level=low；接好可信动态上下文来源后才开 structured；重载并用 `/agy cost` 确认有效值。此清单是下一版部署步骤，本次不执行。
 5. 保留 idle_ttl=600、max_sessions=4、max_concurrent=2；只有发现 idle/LRU 是主要原因且容器内存有余量，再由作者调整。双 provider 要评估总进程数。
 6. 回滚：恢复配置备份及 0.4.3 发布包，重载插件；无数据库迁移、无历史格式改写、无全局认证变更。单项灰度先关 structured/冷却，恢复 inherit 与旧预算；完整回滚才撤去代码新增行为。
 
@@ -286,7 +286,7 @@ def record_failure(scope, fingerprint, code, *, origin_turn_id, retry_after=None
 以下是发布取舍，不阻塞本文施工设计；未确认前按文中保守默认实施：
 
 1. 新用户向导是否明确默认推荐纯聊天？建议是；插件 enable_tools 原本已默认 false，线上已有 true 是否主动改由作者决定，不静默改。
-2. “小鱼”动态 system 的具体来源由哪个插件/宿主钩子提供？需作者指定可信分段契约与负责人。若只能拿到拼接后的字符串，0.5.0 保持 strict，不宣称已解决该来源的每轮 system 漂移。
+2. 生产实例动态 system 的具体来源由哪个插件/宿主钩子提供？需作者指定可信分段契约与负责人。若只能拿到拼接后的字符串，0.5.0 保持 strict，不宣称已解决该来源的每轮 system 漂移。
 3. 老用户是否接受新增 history_tokens=6000 立即限制重放？建议接受并显著提示；若要求完全保持旧行为，则旧配置迁移为 0，只在“应用推荐预算”时启用，相关验收按实际配置分组。
 4. “记忆删除”是否必须保证模型彻底不再保有旧内容？建议默认是，触发重建；只有纯检索快照更新才适用瞬时数据替代语义。
 5. 60 秒 QUOTA 冷却和 30 秒 EMPTY 去重是否符合宿主回落体验？是否能取得宿主稳定请求 ID，以减少无 ID 时的重复问题误抑制？

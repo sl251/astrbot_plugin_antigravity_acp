@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before submitting, search existing issues. Do not include API keys, OAuth codes, tokens, personal identifiers, or raw private logs.
+        Before submitting, search existing issues. Do not include API keys, OAuth codes or authorization links, tokens, account identifiers/email, proxy addresses or credentials, chat or tool contents, group IDs, session traces/checkpoints, private paths, or raw private logs.
   - type: textarea
     id: reproduction
     attributes:
@@ -22,7 +22,7 @@ body:
     id: versions
     attributes:
       label: Versions and platform
-      description: Include the plugin, AstrBot and AGY CLI versions, OS, and whether this runs in Docker.
+      description: Include the plugin, AstrBot and AGY CLI versions, OS, and whether this runs in Docker. For layout issues, include browser version, zoom and viewport.
       placeholder: "Plugin v…, AstrBot v…, AGY v…, Linux / Docker"
     validations:
       required: true
@@ -30,7 +30,7 @@ body:
     id: diagnostics
     attributes:
       label: Redacted diagnostic report
-      description: In the dashboard, open Environment & sign-in → Advanced diagnostics → Copy redacted diagnostic report. Review it before posting. If the dashboard cannot load, describe the error instead.
+      description: In the dashboard, open Environment & sign-in → Advanced diagnostics → Copy redacted diagnostic report. Review it for private data before posting. If the dashboard cannot load, describe the error and include redacted /agy doctor output if available.
       render: text
     validations:
       required: false

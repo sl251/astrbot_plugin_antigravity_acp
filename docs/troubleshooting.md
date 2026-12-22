@@ -1,6 +1,6 @@
 # Agent 排障 SOP
 
-先记录部署 SHA、插件/宿主/Python/CLI 版本、服务用户和容器内路径。管理员可执行 `/agy doctor`，保留脱敏 `stage`、`error_code`、CLI `exit_code`、是否已发 prompt、可见输出、工具交接/结果与 fallback 次数。未知字段保留未知。沿发现/启动 → 认证 → 握手/目录 → 保存 → 生成 → 工具审批/执行/回填定位阶段。输出或工具副作用之后停止自动重试，详细边界见[架构](architecture.md#会话历史与防重放)。
+先在本地核对部署 SHA、插件/宿主/Python/CLI 版本、服务用户和容器内路径；公开报告中省略私人用户名、主机名及部署绝对路径。管理员可执行 `/agy doctor`，保留脱敏 `stage`、`error_code`、CLI `exit_code`、是否已发 prompt、可见输出、工具交接/结果与 fallback 次数。未知字段保留未知。沿发现/启动 → 认证 → 握手/目录 → 保存 → 生成 → 工具审批/执行/回填定位阶段。输出或工具副作用之后停止自动重试，详细边界见[架构](architecture.md#会话历史与防重放)。
 
 不以重登、重装、清空目录或放开内置能力作为通用修复。
 
@@ -26,6 +26,7 @@
 | `IMAGE_PATH 图片不在已授权媒体目录内`，带附加图片的消息整轮 fallback | [media.py](../agy_provider/media.py) `_local` 与 `media_roots` 校验 | [test_auth_config.py](../tests/test_auth_config.py)、[test_b07_b08_regressions.py](../tests/test_b07_b08_regressions.py) | — |
 | `UNSUPPORTED` 且 `agy_customizations_mode=minimal`，或自检通过但对话全 `UNSUPPORTED` | [probe.py](../agy_provider/probe.py)、[onboarding.py](../agy_provider/onboarding.py) `next_step`、[process.py](../agy_provider/process.py) `launch_args` | [自检](../tests/test_diagnostics.py)、[握手](../tests/test_acp.py) | 改回 `inherit` 后重载；旧 CLI 不支持 `--include-default-customizations` |
 | `history_rewrite` 频发、图片重复或丢失 | [messages.py](../agy_provider/messages.py)、[session_policy.py](../agy_provider/session_policy.py) `compare_history` / `decide_reuse`、[turn_runner.py](../agy_provider/turn_runner.py)、[sessions.py](../agy_provider/sessions.py)、[media.py](../agy_provider/media.py) | [会话池](../tests/test_sessions.py)、[模式](../tests/test_tools_mode.py)、[历史图片](../tests/test_prompt_images.py)、[媒体](../tests/test_media.py) | [会话复用](#会话复用与历史重写)、[图片检查](#工具图片与监控) |
+| 开启实验性恢复后仍冷重建、`auth_changed`、检查点撤销失败 `CLOSED` | [session_resume.py](../agy_provider/session_resume.py)、[sessions.py](../agy_provider/sessions.py)、[turn_runner.py](../agy_provider/turn_runner.py) | [会话池](../tests/test_sessions.py)、[防重放](../tests/test_host_replay.py) | [跨重启恢复](#实验性跨重启会话恢复) |
 | 额度为空、过期或登录中 `LOGIN_BUSY` | [quota.py](../agy_provider/quota.py)、[onboarding.py](../agy_provider/onboarding.py)、[app.js](../views/setup/app.js) | [缓存与环境](../tests/test_issue38_quota.py)、[端点与 CSRF](../tests/test_onboarding.py)、[页面刷新](../tests/setup.test.mjs) | [额度与统计](#额度与统计) |
 | `STORAGE_UNAVAILABLE`、「仅内存统计」、监控 401/403 | [monitoring.py](../agy_provider/monitoring.py)、[host_registry.py](../agy_provider/host_registry.py)、[daily_usage.py](../agy_provider/daily_usage.py)、[turn_history.py](../agy_provider/turn_history.py)、[telemetry.py](../agy_provider/telemetry.py) | [监控](../tests/test_monitoring.py)、[每日](../tests/test_issue38_daily.py)、[明细](../tests/test_turn_history.py)、[失败记录](../tests/test_failure_events.py) | [额度与统计](#额度与统计) |
 | 私聊 `/agy` 落入 LLM | [main.py](../main.py)、[onboarding.py](../agy_provider/onboarding.py) `command_scope_warning` | [命令路由](../tests/test_commands.py) | [可用插件](#私聊中-agy-cost-被当成对话) |
@@ -63,7 +64,7 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 ## EMPTY、权限拒绝与 #12
 
-按单轮追踪工具观察、ACP permission、MCP `tools/call`、宿主审批/执行、结果回填和最终正文。交接后暂时无正文是中间态。上游明确错误优先；无上游错误且本轮权限拒绝导致无正文时看 `TOOL_PERMISSION`，其余 `EMPTY` 再核对终态。计费输出 Token 无法代替正文证据。
+按单轮追踪工具观察、ACP permission、MCP `tools/call`、宿主审批/执行、结果回填和最终正文。交接后暂时无正文是中间态。上游明确错误优先；无上游错误且本轮权限拒绝导致无正文时看 `TOOL_PERMISSION`，其余 `EMPTY` 再核对终态。计费输出 Token 无法代替正文证据。v0.16.0 中，已知内置工具被拒后空 `end_turn` 走 `BuiltinDenied`；无既往交付或工具副作用时交付本地终态提示而不重放。其他权限拒绝后的空终态归类为 `TOOL_PERMISSION`、`no_retry=True`；仅仍符合条件的未输出且无工具副作用失败保留显式宿主 fallback 资格，已交接或执行工具等有副作用场景另标记 `no_fallback=True`。CLI 1.6.1 的相关协议核验不是其内置 `read_file` 的专项验收。
 
 合法 MCP 被拒时核对活跃 prompt、名称/ID/状态、唯一 `allow_once` 与终态时序。终态后、过期、重复、跨会话、未知工具及永久许可（`allow_always`）继续拒绝。已许可却无 `tools/call` 查 CLI/relay；到宿主后查原始 schema、预算、审批和回填。本轮尚无正文、工具执行及交接时，已识别的内置拒止可由 Provider 本地提示结束；只有搜索通知文案提示请求可能已发出。见[工具策略](api.md#工具策略)。
 
@@ -102,6 +103,8 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 
 带图消息后仅下一轮出现 `history_rewrite` 时，核对出站副本是否删除了说明、压缩或移除了图片，而宿主下一轮又返回原版。单靠 `_no_save` 无法还原被替换的内容。上游可接入[当前用户消息的持久化副本](architecture.md#当前用户消息的持久化副本)。`omitted_messages` 反映本地重放预算，调大 `history_bytes` 不会修复历史摘要差异。
 
+宿主在两轮之间追加 assistant 纯文本时，也可能得到 `history_relation=host_append` 并复用；这与截断或改写历史不同。核对宿主实际新增的角色、消息数量和编码字节预算，不要单凭 `reused` 推断历史关系或 Token 缓存。接口条件见[会话历史与防重放](architecture.md#会话历史与防重放)。
+
 ### 频繁出现 history_host_trim
 
 若入站历史恰好等于预期历史的非空、较短后缀，`history_relation=host_trim`。活跃会话仍持有被删前缀，插件会按宿主剩余历史重建。当前对接的 ACP 接口无法按宿主消息边界删除前缀并确认剩余缓存。不要把 `/compact` 当成裁剪接口。插件会保护斜杠命令文本，`context_compaction_*` 仅用于检测同一窗口占用骤降，命中后在本轮及工具回填完成时退役会话。
@@ -109,6 +112,16 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 1. 在「运行监控」核对多轮重建原因。AstrBot 4.30.5 [先按轮数截断，再检查 Token 压缩条件](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/astrbot/core/agent/context/manager.py#L56-L85)。选择 LLM 压缩后，仍需检查 `max_turns` 和 `trim_turns`。
 2. 需要 36 轮硬上限时，按[该版本截断逻辑](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/astrbot/core/agent/context/truncator.py#L119-L127)，第 37 轮触发裁剪。`trim_turns=1` 保留 36 轮，此后每新增一轮就重建。改成 8 或 12 会分别保留 29 或 25 轮，每次丢弃更多旧记忆。若每次只新增一轮且其他条件稳定，中间分别有 7 或 11 轮可复用。缓存命中和用量以实际观测为准。
 3. 若允许更长的上下文，可在该版本关闭轮数硬上限（`max_turns=-1`），核对摘要 Provider 和 Token 阈值。摘要调用有成本，替换历史也可能触发重建。已包含 [AstrBot PR #11978](https://github.com/AstrBotDevs/AstrBot/pull/11978) 的版本请按该版本的摘要设置排查。
+
+## 实验性跨重启会话恢复
+
+默认保持关闭。该功能仅用于受信任的单用户、单账号部署；开启前先阅读[轨迹与本地数据风险](security-hygiene.md#实验性会话恢复的本地数据)。不要把正常内存复用、冷重建后的上下文回放或模型回答正确当成跨重启恢复的证据。
+
+1. 在 AstrBot 插件配置中将 `experimental_session_resume` 设为 `true`，保存并重载，使用有持久实例身份的实例和有稳定会话身份的普通聊天。先保持模型/档位、人格、工具快照和登录环境不变，连续发送两条短文本，待最终回复及工具回填正常结束，再正常重启服务或重载插件。
+2. 在同一宿主会话中发第三条短文本，检查「运行监控」对应实例的单轮明细。若 `session/resume` 恢复成功，应观察到 `reused=true`，无本轮历史重放（例如 `replay_bytes=0` 的短文本对照）；`input_cached` 反映上游计量，不保证大于零。v0.16.0 的历史实机验收限 Linux Docker / AstrBot 4.30.4 / 官方 CLI 1.6.1；不能外推至 Windows/macOS 或真实跨重启多步工具交接。
+3. 冷重建先查实例/会话身份是否稳定、24 小时有效期及 LRU 是否淘汰、CLI 身份和版本、认证代次、模型/档位、system、工具快照及历史是否变化。恢复不匹配、路径不可用或 CLI 不支持恢复时，未发生成请求且无防重放错误的情况可以冷重建。临时会话、未闭合工具交接、异常终态或疑似上游压缩等可能不生成新检查点。宿主在 AstrBot 4.30.x 的流式最终帧早关路径已修复，但未交付终态、取消或失败仍不能视为成功检查点。
+4. 遇到恢复检查点撤销失败的 `CLOSED`，不要反复发送或手改索引：本轮拒发并标记 `no_retry=True`。检查服务用户对数据目录的权限、磁盘剩余空间、索引或槽位是否被其他运行时占用以及符号链接/重解析点；检查 `request_sent` 和副作用记录再决定是否允许手工对照。登录期间 `auth_changed` 或 `AUTH` 先等待插件内登录和认证检查完成，不直接重放旧请求。
+5. 关闭功能时将配置恢复 `false` 并重载；目录维护会尝试清理恢复索引、闲置轨迹及槽位，仍活动的租约不强删。核对维护告警和目录是否有残留。若异常退出、磁盘或权限问题导致清理失败，停止相关运行时、确认无并发占用后按安全卫生流程处理，勿在活跃运行时靠清空目录修复。
 
 <a id="tool_context-after-tool"></a>
 ## 工具成功后报 TOOL_CONTEXT
@@ -131,6 +144,7 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 - 选择性提前加载无预期效果时，重载后新建 ACP 会话，核对配置名称与 `tools/list` 条目。用相同的合成工具分别测试空配置和单个名称，观察直接调用或 `call_mcp_tool`，并记录 CLI 版本。[配置与实测](api.md#工具策略)
 - 原生 Windows 下本地路径不可用，请改用内嵌 PNG/JPEG 或可访问的图片链接。在 Linux 容器中，先核对「环境与认证」再将插件实际可见的落盘目录加入 `media_roots` 并重载。
 - 图片核对总闸、宿主 `image`、CLI 能力及文件格式。带图续轮遇到 `TOOL_HISTORY` 时，检查闭合交换是否位于尾部、图片标注与缓存段落是否逐一匹配，以及宿主预览是否截掉了缓存段落。报告仅收脱敏数量、来源类型和错误码。
+- iframe 中自绘下拉可用键盘方向键、按键搜索选项、Enter 确认、Escape 逐层关闭；底部空间不足时上翻（上下均不足 44px 时贴顶限高），触发器滚出视口/弹窗或可用宽/高不足 44px（视口小于 60px）时自动收起。若仍错位，记录宿主/浏览器版本、DPI 或缩放、视口、弹窗内滚动及复现步骤；不提交私人截图。#124 原始 Edge Canary 162 / AstrBot 4.30.5 / Windows 高 DPI 真机尚未确认，离线 DOM 检查及替代浏览器验证不是原环境验收。
 - iframe 复制在用户手势内尝试 Clipboard API，再同步 `execCommand("copy")`，失败则选中文本。HTTP 或 sandbox 下 Clipboard API 可能缺失，弹窗可能被宿主拦截。轮询勿重写未变化的输入值，避免折叠选区。
 
 ### 额度与统计

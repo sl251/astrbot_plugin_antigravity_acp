@@ -37,6 +37,8 @@
   </picture>
 </p>
 
+<sub>历史界面演示（v0.10.0）；实际设置和下拉框以当前版本为准。</sub>
+
 ---
 
 <a id="why-acp"></a>
@@ -97,7 +99,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 安装完成后重载或重启插件。
 
-**升级到 [v0.16.0](CHANGELOG.md#01602026-12-21)** 可沿用现有配置。本版将设置页全部下拉框替换为页面内自绘控件、加固官方 AGY CLI 1.6.1 协议与权限拒绝防重试处理，并新增默认关闭的实验性跨重启 ACP 会话恢复（同时修复 AstrBot 4.30.x 流式终态早关导致检查点丢失的问题）。重载后发送 `/agy status` 核对版本。想了解长对话为何重建，可在「运行监控」展开调用明细。需要核对某个模型的工具设置时，打开「工具权限 → 实例能力预览」。
+**升级到 [v0.16.0](CHANGELOG.md#01602026-12-21)** 可沿用现有配置。本版将设置页全部下拉框替换为页面内自绘控件、加固官方 AGY CLI 1.6.1 协议与权限拒绝防重试处理，并新增默认关闭的实验性跨重启 ACP 会话恢复（同时修复 AstrBot 4.30.x 流式终态早关导致检查点丢失的问题）。重载后发送 `/agy status` 核对版本。下拉框支持方向键、按键搜索选项、Enter 确认及 Escape 先关闭列表再关闭弹窗；底部空间不足时上翻，触发器滚出视口/弹窗或可用宽高不足 44px 时自动收起。原故障环境（Windows 高 DPI 的 Edge Canary 162 / AstrBot 4.30.5）仍待原生实机确认。想了解长对话为何重建，可在「运行监控」展开调用明细。需要核对某个模型的工具设置时，打开「工具权限 → 实例能力预览」。
 
 ### 3. 在 WebUI 完成登录与选模
 
@@ -111,13 +113,11 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 | 场景 | 配置位置 | 说明 |
 | :--- | :--- | :--- |
-| **国内网络代理** | 插件 `proxy_mode=custom` + `proxy_url` | 仅注入给 `agy` 子进程（如 `http://127.0.0.1:7890`），不影响其他国内模型；Docker 内请填宿主机内网 IP 或 `host.docker.internal`。 |
+| **国内网络代理** | 插件 `proxy_mode=custom` + `proxy_url` | 仅注入给 `agy` 子进程（如 `http://127.0.0.1:7890`），不影响其他国内模型；Docker 内请填容器实际可达的代理地址；只有已配置且可解析时才使用 `host.docker.internal`。 |
 | **开启工具 / 识图** | 插件 `enable_tools` / `enable_images`<br />+ 宿主模型勾选 `tool_use` / `image` | **两处均需开启**，然后重载插件；可按实例通过 `agy_tools_mode`（`chat` / `tools` / `inherit`）分流。 |
 | **本地附图授权目录** | 插件 `media_roots` | 在支持本地路径的环境中，加入宿主落盘目录（Linux 容器通常为 `/AstrBot/data/temp`）后重载。原生 Windows 请用内嵌 PNG/JPEG 或可访问的图片链接。 |
 
-启用工具后，可在 `eager_mcp_tools` 填入需要提前加载完整参数表的宿主工具名，或填 `*` 加载全部工具，然后重载插件。留空沿用 CLI 默认行为。选择性加载已在 AGY CLI 1.5.26 验证。
-
-实验性跨重启会话恢复 `experimental_session_resume` 默认关闭（`false`），仅面向受信任的单用户、单账号部署。开启后会在插件数据目录保存不含 OAuth 凭据的独立轨迹（最多 24 小时、按 LRU 淘汰），支持重启或重载后通过 `session/resume` 复用；关闭并重载会自动清理残留目录，详情与限制见[工具策略与配置说明](docs/api.md#工具策略)。
+启用工具后，可在 `eager_mcp_tools` 填入需要提前加载完整参数表的宿主工具名，或填 `*` 加载全部工具，然后重载插件。留空沿用 CLI 默认行为。选择性加载已在 AGY CLI 1.5.26 验证，仅影响工具声明的加载方式，不扩展权限或修改原始 schema。AGY CLI 1.6.1 已核验懒加载/直调 MCP 协议及权限拒绝空终态，但未专项验收其内置 `read_file`，不要据此扩大已验证版本范围。
 
 如需延长会话复用时间或在重建时保留更多历史，请在 AstrBot 的 Antigravity ACP 插件配置中调整以下配置，保存后重载插件。
 
@@ -134,6 +134,19 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 开启图片输入后，重建会话时会尝试回放最近 N 条历史用户消息里的本地或内嵌图片。纯文本用户消息也占一轮，工具结果附图按续轮规则处理。设为 `0` 时，历史图片仅保留哈希占位。插件不会重新下载历史链接。历史图片有独立的数量、字节和总超时预算，只在保留完整文本后还有余量容纳图片标注时才附上。同一会话中已校验且身份未变的历史图片在复用时可跳过重复解码，重建时会重新校验需要回放的图片。
 
 > 官方 CLI 按白名单接收用户目录、PATH、临时目录、代理和 CA 路径等环境变量。登录、ACP 和额度查询还会保留对应平台的认证会话信息。使用带凭据的代理时，CLI 会收到完整的代理 URL。Docker 内的代理地址和 CA 路径必须在容器内可用。详见 [子进程环境隔离](docs/security-hygiene.md#cli-子进程环境隔离)。
+
+### 可选：实验性跨重启会话恢复
+
+`experimental_session_resume` 默认关闭（`false`），仅适用于受信任的单用户、单账号部署。已有持久实例身份、稳定会话身份及干净完成且历史、模型、工具和认证等条件一致的会话，才可能在重启、热重载、空闲回收或池容量淘汰后通过 `session/resume` 恢复；条件不符时仍冷重建，不等于永久记忆。
+
+1. 在 AstrBot 的 Antigravity ACP 插件配置中找到「跨重启恢复会话（实验性，默认关闭）」，确认数据目录不会与其他账号或不受信任用户共用，再开启、保存并重载。
+2. 固定会话、模型及档位，连续发送两条不含私人信息的测试文字；比较「运行监控」中的 `reused` 与 `replay_bytes`。正常重载插件或重启宿主后继续同一会话，核对是否仍为 `reused=true`、`replay_bytes=0`，以及能否回忆此前内容。真实对话会产生模型用量。
+3. 若仍重建，先检查历史裁剪、实例和会话身份、认证、配置变更及目录权限。检查点在发包前必须可靠撤销；磁盘满、只读目录或锁失败可能使本轮报 `CLOSED` 并禁止自动重试。不要直接重放已可能产生副作用的请求。
+4. 不再使用时关闭该项并重载，核对插件数据目录中的 `resume/` 恢复状态是否已清理。异常退出、目录权限或清理失败可能留下文件，应先停服再检查并处理残留。插件内官方登录切换会使旧状态失效；开启时不支持在插件外直接执行 `agy login` 换号，应先关闭、重载、停服并确认恢复目录已清理。
+
+检查点有效期为 24 小时；恢复槽上限为每实例 `max(max_sessions × 4, 16)`，按 LRU 淘汰，索引有 16 MiB 字节预算。**这是索引预算，不是轨迹文件的总磁盘上限。** 保存前会清除已知 OAuth 认证文件，但 CLI 本地轨迹可能含聊天正文、图片、工具输出、日志及数据库；请将恢复目录作为私密数据保护。参见[配置说明](docs/api.md#实验性会话恢复配置)和[安全说明](docs/security-hygiene.md#实验性会话恢复的本地数据)。
+
+历史验收：Linux Docker / AstrBot 4.30.4 / 官方 CLI 1.6.1 在真实 webchat 重启后命中恢复，一次样本为 `reused=true`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`。这不是所有模型或用户的缓存收益保证；原生 Windows/macOS 跨重启、真实多步工具交接跨重启及长期磁盘占用仍待验证。详见 [v0.16.0 历史验收](docs/testing.md#agy-161-协议与跨重启恢复验收123)。
 
 ---
 
@@ -169,6 +182,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
   插件已自动过滤 AstrBot 4.29.4 / 4.30 已知失实本地能力声明，并对 Safe Mode 第 4 条规则做等义改写以消除已知伪 429。若开启「使用电脑能力 → 本机环境」后仍频繁 429，可暂切回「不允许任何环境」作临时对照排查（非通用修复）。
 
 - **遇到 `REGION` 或账号验证提示**：`REGION` 停止本轮自动重试；未交付内容时宿主仍可能切换模型。账号级限制不会触发备用重放。各错误的短暂冷却与诊断口径见[账号风险与诊断](docs/security-hygiene.md#账号风险限流与申诉诊断)。
+- **权限拒绝后返回空正文**：CLI 1.6.1 的已验证行为是拒绝后仍可返回空 `end_turn`，已知内置工具被拒且没有既往交付或工具副作用时，插件交付本地提示而不重放；其他权限拒绝归类为 `TOOL_PERMISSION` 并禁止自动重试（`no_retry`）。仅仍具备 fallback 资格的未交付、未执行工具、无副作用失败才可能由宿主显式 fallback。已输出正文、已交接工具、已记为工具使用、进入工具结果续轮或疑似已触发自动内置搜索（`auto_builtin_possible`）时禁止 fallback 重放（`no_fallback`）。
 - **Windows 钥匙串登录后，切换账号仍显示旧额度**：成功快照按当前用户和配置目录缓存，最多保留 60 秒。若在插件外切换账号，手动刷新额度。[#105](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/105)
 - **AstrBot 4.30.x 某个插件注入临时图文后每轮重建**：v0.15.4 会核对并恢复 `extra_user_content_parts` 临时标记；真实改写或无法可靠匹配时仍可能重建。见[会话复用排障](docs/troubleshooting.md#会话复用与历史重写)。
 
@@ -177,7 +191,8 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 
 - **带图消息报 `IMAGE_PATH`** 时，先看「环境与认证」里的平台提示。原生 Windows 设置 `media_roots` 也无法启用本地路径。Linux 容器请检查实际落盘目录和授权范围（[#50](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/50)）。
 - **某个模型用不了工具** 时，在「工具权限 → 实例能力预览」选择该实例。下方的全局策略适用于所有允许工具的实例。显示「需同步」时先核对模型配置。关闭联网搜索后，CLI 仍可能在插件观察到调用前发出请求（[#100](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/100)）。
-- **复用率偏低** 时，在「运行监控」查看常见重建原因和处理建议。展开调用明细可分别查看当前输入、历史回放和临时上下文的字节数。
+- **复用率偏低** 时，在「运行监控」查看 `history_relation`（历史关系）、重建原因及 `reused`，展开调用明细核对 `replay_bytes` 与 `input_cached`。会话复用率不是上游 Token 缓存命中率。宿主轮数裁剪（`history_host_trim`）或摘要替换均可能触发重建；放大 `history_bytes` 仅调整插件自身的出站文本预算（包括冷重放），不会消除真实历史变化。核对宿主 `max_turns` / `trim_turns` 和摘要设置，见[历史裁剪排障](docs/troubleshooting.md#频繁出现-history_host_trim)。
+- **主动消息或带图投影导致重建**：#115 起，在前缀一致且无其他重建原因的普通用户轮，可桥接宿主追加的最多 8 条、正文共 16 KiB UTF-8 的纯文本助手消息；工具字段、非纯文本或超预算仍需重建。#121 提供可信宿主扩展的可选 `agy_persisted_user` 对齐接口，不改变实际出站图文及工具续轮限制，开发者见[持久化副本契约](docs/architecture.md#当前用户消息的持久化副本)。
 - **工具耗时久后报 `TOOL_STALE` / `TOOL_TIMEOUT`**：确认版本 ≥ `v0.8.6`。满足同运行与历史前缀校验的迟到结果将重建一次无工具总结，禁止重复执行工具。详见[宿主工具执行超时后的回填](docs/troubleshooting.md#宿主工具执行超时后的回填)。
 - **同一会话连续出现 `history_rewrite`**：确认版本 ≥ `v0.8.2` 并检查续聊轮是否 `reused=true`；真实历史编辑仍会触发重建。详见[会话复用与历史重写](docs/troubleshooting.md#会话复用与历史重写)。
 - <a id="mcp-image-output"></a>**工具回看图片报 `TOOL_HISTORY`，或模型看不到 MCP 工具返回的图片**：从 `v0.9.0` 起，插件支持 `assistant / tool / user(图片)` 续轮校验及 MCP 图片回传。CLI 可能将工具返图保存为本地文件。这些文件仍受原生读取权限限制，模型可能无法看到图片。用户直接发图走独立链路。v0.15.1 起兼容 AstrBot 4.30 的合法拼图或缩放预览标签，图片和原工具结果仍须匹配。[#103](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/103) · [#78](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/78)
@@ -187,7 +202,7 @@ git clone --branch main https://github.com/sl251/astrbot_plugin_antigravity_acp.
 </details>
 
 > 💡 **遇到疑难报错或想参与二开？**<br />
-> 在 WebUI「环境与认证 → 高级诊断」点击**复制脱敏诊断报告**（已自动清洗凭据与路径），随 [Bug 模板](.github/ISSUE_TEMPLATE/bug_report.yml) 提交；或者直接把本仓库与诊断报告丢给你的 AI 助手并让它先读 [`AGENTS.md`](AGENTS.md)，它就能按排障索引定位问题，然后烧你的 token 帮我修插件（目移）。
+> 在 WebUI「环境与认证 → 高级诊断」点击**复制脱敏诊断报告**（自动脱敏，提交前仍需检查私人内容和环境标识，勿附授权码、凭据或原始私人日志），随 [Bug 模板](.github/ISSUE_TEMPLATE/bug_report.yml) 提交；或者直接把本仓库与诊断报告丢给你的 AI 助手并让它先读 [`AGENTS.md`](AGENTS.md)，它就能按排障索引定位问题，然后烧你的 token 帮我修插件（目移）。
 
 ---
 
