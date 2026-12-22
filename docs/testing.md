@@ -177,12 +177,12 @@ git diff --check
 
 - **受信任单用户、单账号边界**：插件内登录切换自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并尝试清理 `resume/`；插件外部手动执行 `agy login` 换号属于不受支持的操作（换号前应停服并清理恢复目录）。不读取、复制或哈希 OAuth 凭据，不调用 `login --status` 识别账号。
 - **检查点撤销失败 fail-closed 修复**：针对 `3f02f47` 复现的“锁超时、写入/替换失败、只读/满盘或旧槽位被占用时仍继续发包”问题，发包前 `discard_persisted(..., strict=True)` 须在索引事务内原子删除旧绑定并写入撤销水位；任一撤销失败均直接阻断发送（`CLOSED`，`no_retry=True`）并退役会话，旧运行时延迟保存亦被撤销水位拒绝并销毁。
-- **隐私与磁盘预算边界**：`index-v1.json` 不存对话正文，但含 ACP 会话 ID、绑定元数据与哈希（同样应视作私密数据）（受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载将尝试清理 `resume/`；受权限、磁盘或占用等影响可能残留，须检查实际清理结果。该预算不是轨迹数据磁盘限额。
+- **隐私与磁盘预算边界**：`index-v1.json` 不存对话正文，但含 ACP 会话 ID、绑定元数据与哈希（同样应视作私密数据，受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载将尝试清理 `resume/`；受权限、磁盘或占用等影响可能残留，须检查实际清理结果。该预算不是轨迹数据磁盘限额。
 
 - **协议实测（2026-12-20，Linux 容器，官方原生 CLI `1.6.1`，`gemini-4-hydrogen` / `low`）**：
   - 握手声明 `agentInfo={"name":"Antigravity ACP Server","version":"1.6.1"}`、`sessionCapabilities` 含 `resume/close/load/list/additionalDirectories/fork`、`_meta.antigravity` 含 `tier/systemPrompt.append/autoReview/turnUsage: true`；`available_commands_update` 下发 14 条命令。MCP 建连首帧为 `server/discover`（`2026-07-28`），回 `-32601` 后自动回退 `initialize`（`2025-11-25`）。
   - 懒加载 MCP 显式携带 `name="call_mcp_tool"`、`kind="execute"`、`ServerName="astrbot"`（无 8 位十六进制后缀），无参 `ping_probe` 的 `Arguments` 与 `tools/call.arguments` 均为 `{}`。提前加载直调显式携带 `name="mcp_astrbot_<wire>"`、`kind="other"` 并附 `toolSummary`。
-  - 权限拒绝后均返回 `stopReason="end_turn"` 且正文为空；纯聊天诱导 `run_command` 时，插件在 `tool_call` 通知阶段即抛 `BuiltinDenied("TOOLS_DISABLED")`（`no_retry=no_fallback=True`）。
+  - 权限拒绝后均返回 `stopReason="end_turn"` 且正文为空；纯聊天诱导 `run_command` 时，`AcpClient` 在 `tool_call` 通知阶段即抛 `BuiltinDenied("TOOLS_DISABLED")`（`no_retry=no_fallback=True`；若无既往交付或工具副作用，上层 `provider.py` 会改为交付本地终态提示而不重放）。
   - `session/close` 返回 `{}` 且不删除磁盘 `.db`/`brain/`/`annotations/`；跨隔离目录 `session/resume` 与不存在 `sessionId` 均返回 `-32603`；无认证目录返回 `-32000`；`session/resume` 重置 `configOptions` 为默认值且会重新加载 `workspace/AGENTS.md`。
   - 隔离目录内 `agy/antigravity-oauth-token` 符号链接在运行期被 CLI 原子替换为普通文件（不读取内容，仅观测 `lstat` 元数据）；`initialize`/`session/new`/`session/resume`/`usage --json` 均不提供账号/邮箱唯一 ID。
 - **Token 缓存与资源基准对照（同环境）**：

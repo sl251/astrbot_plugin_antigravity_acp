@@ -144,7 +144,7 @@ python -m agy_provider.probe --command /absolute/path/to/agy --timeout 60
 - 选择性提前加载无预期效果时，重载后新建 ACP 会话，核对配置名称与 `tools/list` 条目。用相同的合成工具分别测试空配置和单个名称，观察直接调用或 `call_mcp_tool`，并记录 CLI 版本。[配置与实测](api.md#工具策略)
 - 原生 Windows 下本地路径不可用，请改用内嵌 PNG/JPEG 或可访问的图片链接。在 Linux 容器中，先核对「环境与认证」再将插件实际可见的落盘目录加入 `media_roots` 并重载。
 - 图片核对总闸、宿主 `image`、CLI 能力及文件格式。带图续轮遇到 `TOOL_HISTORY` 时，检查闭合交换是否位于尾部、图片标注与缓存段落是否逐一匹配，以及宿主预览是否截掉了缓存段落。报告仅收脱敏数量、来源类型和错误码。
-- iframe 中自绘下拉可用键盘方向键、首字母查找、Enter 确认、Escape 逐层关闭；短视口下会翻转或收起。若仍错位，记录宿主/浏览器版本、DPI 或缩放、视口、弹窗内滚动及复现步骤；不提交私人截图。#124 原始 Edge Canary 162 / AstrBot 4.30.5 / Windows 高 DPI 真机尚未确认，离线 DOM 检查及替代浏览器验证不是原环境验收。
+- iframe 中自绘下拉可用键盘方向键、按键搜索选项、Enter 确认、Escape 逐层关闭；底部空间不足时上翻（上下均不足 44px 时贴顶限高），触发器滚出视口/弹窗或可用宽/高不足 44px（视口小于 60px）时自动收起。若仍错位，记录宿主/浏览器版本、DPI 或缩放、视口、弹窗内滚动及复现步骤；不提交私人截图。#124 原始 Edge Canary 162 / AstrBot 4.30.5 / Windows 高 DPI 真机尚未确认，离线 DOM 检查及替代浏览器验证不是原环境验收。
 - iframe 复制在用户手势内尝试 Clipboard API，再同步 `execCommand("copy")`，失败则选中文本。HTTP 或 sandbox 下 Clipboard API 可能缺失，弹窗可能被宿主拦截。轮询勿重写未变化的输入值，避免折叠选区。
 
 ### 额度与统计
