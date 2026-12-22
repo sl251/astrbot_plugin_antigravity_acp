@@ -47,7 +47,7 @@ CI 另行检出 [AstrBot 4.30.0 正式版](https://github.com/AstrBotDevs/AstrBo
 
 4.30.0 正式版另有 `python -m unittest tests.test_astrbot_430_contract -v`，覆盖图片结果索引、压缩 Provider 的无工具边界与会话身份。将 `AGY_HOST_430_RELEASE_RUNNER_SOURCE` 指向官方 `b6dfe22` checkout 下的 `astrbot/core/agent/runners/tool_loop_agent_runner.py`，runner 签名和真实模板检查会从同一源码树取材。未设置时该源码用例跳过。[正式版契约测试](../tests/test_astrbot_430_contract.py)
 
-v0.9.5 发布前已在 `shanghai` 实机完成宿主契约复核：宿主 Python 3.13.5 与 AstrBot 4.29.4 容器（Python 3.12.13）各自注入官方 4.29.4 runner/manager 与 v4.30.0-beta.2 runner/manager 源码，全量 428 项通过（11 项 Windows 专属跳过），`test_b06_side_effects` 4/4（含 #32 配对副作用用例）、`test_host_replay` + `test_routing` 20 项无跳过，会话/工具回填/诊断/故障守卫交叉回归 87 项通过。4.30 阶段适配证据与退役条件见 [兼容登记](compatibility.md)。
+v0.9.5 发布前已在 Linux 宿主实机完成宿主契约复核：宿主 Python 3.13.5 与 AstrBot 4.29.4 容器（Python 3.12.13）各自注入官方 4.29.4 runner/manager 与 v4.30.0-beta.2 runner/manager 源码，全量记录为 428 项（其中记载 11 项 Windows 专属跳过；原始计数未独立核对），`test_b06_side_effects` 4/4（含 #32 配对副作用用例）、`test_host_replay` + `test_routing` 20 项无跳过，会话/工具回填/诊断/故障守卫交叉回归 87 项通过。4.30 阶段适配证据与退役条件见 [兼容登记](compatibility.md)。
 
 v0.9.6 发布前，PR #67 完成 Windows 本地全量回归（Python 3.11：413 通过、29 跳过；3.12 注入宿主源码：422 通过、20 跳过）、Node 55 项、字节编译/JS 语法/`git diff --check` 与全仓敏感扫描，CI Ubuntu/Windows × Python 3.11/3.12 四组全绿；注入 AstrBot 4.29.4（`6133541`）与 4.30.0-beta.2（`6ee16ac`）runner/manager 源码的 52 项路由、fallback 和工具回归通过。真实官方 CLI 静默更新失权、容器卷/ACL/noexec、真实 Google 刷新或代理断流、真实 iframe 与生产部署未验收。
 
@@ -56,8 +56,8 @@ v0.9.6 发布前，PR #67 完成 Windows 本地全量回归（Python 3.11：413 
 发布提交为 `5a290e1`。
 
 - **CI 与离线回归**。审计专项五个 PR 的 CI 全绿，回归矩阵为 Ubuntu / Windows × Python 3.11 / 3.12、Node 22，另有固定 4.29.4 runner 门禁 8/8。Windows 11（Python 3.11 / 3.12）与 Linux（Python 3.13.5）全量离线回归规模为 Python 413–465 项、Node 55–79 项。注入 4.29.4（`6133541`）、4.30.0-beta.2（`6ee16ac`）和 4.30.0 正式版（`b6dfe22`）runner/manager 的定向回归通过。[发行记录](../CHANGELOG.md#01002026-12-02)、[CI 工作流](../.github/workflows/test.yml)
-- **4.30.0 staging 冒烟**。2026-12-02 在 `shanghai` 使用官方 4.30.0 镜像（Python 3.12.16）与生产数据副本，插件加载和 `host_compat` 安装成功，默认 `agy_acp` Provider 完成 `initialize` 和 `session/new` 检测（`passed`，官方 CLI 1.5.22，缓存 5 个模型），WebUI 和消息发送通过。[发行记录](../CHANGELOG.md#01002026-12-02)
-- **4.30.0 生产实机**。同日 `shanghai` 升级至官方 4.30.0 镜像（Python 3.12.16），部署插件 0.10.0，旧插件目录整包备份。插件加载、`host_compat` 安装、CLI 1.5.22 检测 `passed`，获 5 个模型。WebUI 和消息发送由维护者实机验收通过。[状态索引](plan-status.md#近期已实现及证据范围)、[兼容登记](compatibility.md#仍需关注的验证边界)
+- **4.30.0 staging 冒烟**。2026-12-02 在 Linux 容器使用官方 4.30.0 镜像（Python 3.12.16）与生产数据副本，插件加载和 `host_compat` 安装成功，默认 `agy_acp` Provider 完成 `initialize` 和 `session/new` 检测（`passed`，官方 CLI 1.5.22，缓存 5 个模型），WebUI 和消息发送通过。[发行记录](../CHANGELOG.md#01002026-12-02)
+- **4.30.0 生产实机**。同日生产宿主升级至官方 4.30.0 镜像（Python 3.12.16），部署插件 0.10.0，旧插件目录整包备份。插件加载、`host_compat` 安装、CLI 1.5.22 检测 `passed`，获 5 个模型。WebUI 和消息发送由维护者实机验收通过。[状态索引](plan-status.md#近期已实现及证据范围)、[兼容登记](compatibility.md#仍需关注的验证边界)
 - **未验证**。真实 iframe 完整交互矩阵、QQ 端到端工具链、Windows/macOS 实机、长期高并发与生产延迟。
 
 ## 全量离线回归
@@ -103,7 +103,7 @@ git diff --check
 
 ### v0.11.1 官方额度查询与自动刷新验收
 
-- **官方 CLI 隔离实测（2026-12-05，`xiaoyu` `astrbot` 容器，官方 CLI `1.5.25`）**：串行低频实测 `agy usage --json`（5921 ms / 6159 ms）、`agy usage --output-format json`（5940 ms）与 `agy -p "/usage" --output-format json`（5922 ms / 6624 ms），5 次均退出码 `0`、`num_turns=0`、五项 token 全为 `0`、未观测到 429 提示；临时空白 `HOME` 下未登录退出码 `1`（stderr 提示 `Please sign in ...`），未知参数退出码 `2`（stderr 含 `flags provided but not defined:`），未修改生产配置或插件。
+- **官方 CLI 隔离实测（2026-12-05，Linux AstrBot 容器，官方 CLI `1.5.25`）**：串行低频实测 `agy usage --json`（5921 ms / 6159 ms）、`agy usage --output-format json`（5940 ms）与 `agy -p "/usage" --output-format json`（5922 ms / 6624 ms），5 次均退出码 `0`、`num_turns=0`、五项 token 全为 `0`、未观测到 429 提示；临时空白 `HOME` 下未登录退出码 `1`（stderr 提示 `Please sign in ...`），未知参数退出码 `2`（stderr 含 `flags provided but not defined:`），未修改生产配置或插件。
 - **离线回归（Windows / Python 3.12.10 / Node 24.11.1）**：`tools/check_sensitive.py`、`compileall`、`node --check`、Node 前端测试、Python `unittest` 与 `git diff --check` 全绿；[tests/fixtures/issue38/quota_usage_v1522_sample.json](../tests/fixtures/issue38/quota_usage_v1522_sample.json) 为按实测结构脱敏投影的合成夹具。
 - **浏览器预览验收**：通过本地静态预览台挂载真实 `views/setup/` 与可控 mock bridge，验证控制台零报错、50 个资源全部 200、`official_fresh`（浅/深色、中英文、60s/120s/300s 切换、开关启停、手动刷新保留卡片）、`stale_timeout`、`unauth`、`legacy`、`unknown_fields` 及 `360px` 窄屏无溢出/重叠（代表性截图见 [quota-auto-refresh.png](assets/quota-auto-refresh.png)）。
 - **未验证边界**：CLI `1.5.17`～`1.5.21` 旧版本命令路径实机运行、真实 AstrBot iframe 宿主多标签长时运行、CI 矩阵与生产部署。
@@ -113,13 +113,13 @@ git diff --check
 - **审查与发布（2026-12-05）**。PR #87 经 Codex `gpt-6.2-sol/high` 独立审查并修复 5 项（1 中、4 低），审查修复提交为 `1fcb3b6`，合并提交为 `0d7d186`。发版提交 `9cfd907` 同步 `metadata.yaml`、`agy_provider/_version.py` 和 `CHANGELOG.md` 至 0.12.0，标签为 `v0.12.0`。[发行记录](../CHANGELOG.md#01202026-12-05)
 - **CI**。PR #87 的 `1fcb3b6` 在 Ubuntu/Windows × Python 3.11/3.12 矩阵、macOS 合成测试与 `--network=none` Docker 专项均通过。macOS 与断网容器专项使用合成 CLI 与 relay 夹具。[CI 工作流](../.github/workflows/test.yml)
 - **本地离线回归**。合并后 `python3 -W error::ResourceWarning -m unittest discover -s tests` 共 562 项，538 通过、24 跳过。`node --test tests/setup.test.mjs` 通过 96/96 项，`compileall`、`python tools/check_sensitive.py` 和 `git diff --check` 均通过。
-- **宿主 staging（2026-12-05，`shanghai`，AstrBot 4.30.0 / Python 3.12.16，`astrbot` 容器）**。容器内 staging 回归运行 562 项，结果为 OK，通过和跳过明细未记录。
-- **生产实机（同日，同宿主）**。替换插件目录前将 0.11.1 备份至 `/opt/astrbot/backups/`。部署 0.12.0 后，插件加载、`host_compat` 安装和 `agy_acp` 注册均成功，`GET setup/status` 与 `GET monitor/quota` 均返回 200。webchat 验收客户端用自签 JWT 接入 `/api/v1/unified-chat/ws`，经 AstrBot 和官方 CLI 收到真实回复，单轮 TTFT 7.34 s、全程 8.52 s。
+- **宿主 staging（2026-12-05，Linux，AstrBot 4.30.0 / Python 3.12.16，`astrbot` 容器）**。容器内 staging 回归运行 562 项，结果为 OK，通过和跳过明细未记录。
+- **生产实机（同日，同宿主）**。替换插件目录前将 0.11.1 备份到宿主备份目录。部署 0.12.0 后，插件加载、`host_compat` 安装和 `agy_acp` 注册均成功，`GET setup/status` 与 `GET monitor/quota` 均返回 200。webchat 验收客户端用自签 JWT 接入 `/api/v1/unified-chat/ws`，经 AstrBot 和官方 CLI 收到真实回复，单轮 TTFT 7.34 s、全程 8.52 s。
 - **未验证边界**。Windows/macOS 实机（Windows Job Object 与 `taskkill`、macOS 钥匙串）、企业认证代理与自签 CA、`--network=none` Docker 生产方式、生产 QQ 端到端工具链及长期高并发。真实 iframe 完整交互矩阵和生产延迟分布仍待验证。
 
 ### v0.13.0 宿主工具与额度回归
 
-- **官方 CLI 实测（2026-12-09）**。在 `xiaoyu` 的 Linux AstrBot 容器内，以 AGY CLI 1.5.26 和两个合成工具做隔离 ACP 对照。标记后的工具走直接调用，未标记的工具走 `call_mcp_tool`。完整工具桥复验使用候选提交 `6bfd934`，同一轮完成两种调用与结果回填，授权拒绝为零。CLI 将 `Arguments: null` 转发为 `arguments: null`，桥交付的参数为 `{}`。本次实测范围为 CLI 和插件工具桥，宿主工具执行使用合成回填。[#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93)
+- **官方 CLI 实测（2026-12-09）**。在 Linux AstrBot 容器内，以 AGY CLI 1.5.26 和两个合成工具做隔离 ACP 对照。标记后的工具走直接调用，未标记的工具走 `call_mcp_tool`。完整工具桥复验使用候选提交 `6bfd934`，同一轮完成两种调用与结果回填，授权拒绝为零。CLI 将 `Arguments: null` 转发为 `arguments: null`，桥交付的参数为 `{}`。本次实测范围为 CLI 和插件工具桥，宿主工具执行使用合成回填。[#91](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/91) · [#93](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/93)
 - **离线与 CI**。已检查工具权限、中英文配置及 `reset_time` 缺省的额度样本。发布提交 `0bff229` 的主分支完整回归、标签发布工作流和下载包 SHA-256 校验均通过。[#94](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/94) · [main CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249343968) · [发布 CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/48249629615) · [v0.13.0 Release](https://github.com/sl251/astrbot_plugin_antigravity_acp/releases/tag/v0.13.0)
 
 ### v0.13.1 日志兼容验收
@@ -135,7 +135,7 @@ git diff --check
 
 - **范围与基线**：基于 `0e39afc`（v0.14.0），在不改变版本号、配置或对外契约的前提下分批拆分 `tool_schema.py`、`tool_snapshot.py`、`session_policy.py`、`host_registry.py`、`turn_runner.py`、`host_turn.py`，收敛 `ToolBroker` 权限账本并消除循环懒导入；新增架构边界、状态所有权与单轮关闭契约回归，后续含诊断字面量修复提交 `b6e6ff1`。[#98](https://github.com/sl251/astrbot_plugin_antigravity_acp/issues/98) · [PR #99](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/99)
 - **离线与 CI**：Windows（Python 3.12.10）`1a5264a` 全量 610 项全绿（577 通过、33 跳过，`-W error::ResourceWarning` 零告警），Node `97/97` 通过；PR #99 最新代码提交 `b6e6ff1` 的 Ubuntu/Windows × Python 3.11/3.12、macOS 隔离、断网 Docker 专项及固定 4.29.4 runner 契约（14/14）全部通过。
-- **Linux 容器与真实 CLI 实机（2026-12-10，`xiaoyu` `astrbot` 容器，提交 `1a5264a`）**：容器（Python 3.12.13）离线全量 610 项全绿（585 通过、25 跳过）；注入 AstrBot `4.30.0` `tool_loop_agent_runner.py` 运行 `tests.test_host_replay` 8 通过（2 项 4.29.4 用例跳过），`install_host_compat`/`uninstall_host_compat` 验证通过。使用官方原生二进制 `/AstrBot/data/tools/agy/antigravity`（CLI `1.5.27`，模型 `gemini-4-hydrogen`）完成隔离实测：`probe` 通过（5 个模型）、两轮对话复用（第 1 轮 `reused=False`、第 2 轮 `reused=True`）及 MCP 工具桥单次授权交接回填闭环（`tool_calls=1`、`status=ok`）。
+- **Linux 容器与真实 CLI 实机（2026-12-10，Linux AstrBot 容器，提交 `1a5264a`）**：容器（Python 3.12.13）离线全量 610 项全绿（585 通过、25 跳过）；注入 AstrBot `4.30.0` `tool_loop_agent_runner.py` 运行 `tests.test_host_replay` 8 通过（2 项 4.29.4 用例跳过），`install_host_compat`/`uninstall_host_compat` 验证通过。使用官方原生 CLI（CLI `1.5.27`，模型 `gemini-4-hydrogen`）完成隔离实测：`probe` 通过（5 个模型）、两轮对话复用（第 1 轮 `reused=False`、第 2 轮 `reused=True`）及 MCP 工具桥单次授权交接回填闭环（`tool_calls=1`、`status=ok`）。
 - **最终只读架构审核（`gpt-6.2-sol` `xhigh`，范围 `0e39afc..b6e6ff1`）**：结论为“可合并”，0 项阻断性回归或安全/并发缺陷；非阻断记录：`tests/test_architecture_boundaries.py` 中 `HOST_ADAPTER_MODULES` 暂未列入 `routing` 与 `session_admin`（目标范围内无对应反向导入，保留为后续维护守卫补充项）。
 - **未验证边界**：`b6e6ff1` 与纯文档收尾提交未重复触发真实 CLI 实机；Windows/macOS 实机 CLI、真实 WebUI iframe 交互、高并发长工具生产流量与多轮图片/超时回填真机流量未实机覆盖。
 
@@ -167,15 +167,19 @@ git diff --check
 | v0.15.7 / [PR #121](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/121) | `tests/test_issue119_persisted_user.py`、`tests/test_tool_pipeline.py` 与 `tests/setup.test.mjs` 覆盖持久化副本对齐、隔离缓存与 `host_trim` 提示。 | 未在真实 AstrBot + PC 宿主扩展环境联调验证。 |
 | v0.15.7 / [PR #122](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/122) | `tests/setup.test.mjs` 与无头 Chrome 沙箱 iframe 覆盖弹窗顶层挂载、禁滤镜契约与背景锁滚。 | 未在原生 Windows 高 DPI + 真实 AstrBot iframe 中复现与复测。 |
 
+### #125 自绘下拉框验收（v0.16.0）
+
+历史验收：PR #125 最终提交 `4fdf877` 的 [Windows / Python 3.12 CI 日志](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50627429804/job/156218404423) 确认前端 115/115 与 Python 回归（共 701 项，668 通过、33 跳过）；独立审查无阻断项。[CI](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50627429804) 8/8 jobs 成功。Windows Edge 159 实际浏览器、模拟 DPR 2.25 的沙箱 iframe 验证了全部 8 个下拉框、键盘、弹窗 Escape 分层、长列表和极小视口安全收起；宿主桥为模拟，原报告的 Edge Canary 162 + Windows 原生高 DPI + AstrBot 4.30.5 未复验，真实读屏和触屏也未验收。
+
 ### AGY 1.6.1 协议与跨重启恢复验收（#123）
 
-**交付范围与部署前提**。交付 AGY `1.6.1` 协议核验与权限拒绝防重试修复（P0）、默认关闭的实验性跨重启 ACP 会话恢复（P1，`experimental_session_resume=false`）、登录失效同步撤销与发包前检查点严格撤销加固，以及陈旧目录清理的重解析点/符号链接防护。基线为 `856b2459`（v0.15.7），并已同步合并含 #125 的最新 `main`。致谢开源参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索；本实现为原生重构编写，未复制第三方源码。
+**交付范围与部署前提**。交付 AGY `1.6.1` 协议核验与权限拒绝防重试修复（P0）、默认关闭的实验性跨重启 ACP 会话恢复（P1，`experimental_session_resume=false`）、登录失效同步撤销与发包前检查点严格撤销加固，以及陈旧目录清理的重解析点/符号链接防护。早期候选基线为 `856b2459`（v0.15.7），最终 PR #126 基线为 `77e780be`（含 #125），交付提交为 `3580046`。致谢开源参考项目 [median-dxz/astrbot_plugin_antigravity_acp](https://github.com/median-dxz/astrbot_plugin_antigravity_acp)（MIT）提供的协议调研线索；本实现为原生重构编写，未复制第三方源码。
 
-- **受信任单用户、单账号边界**：插件内登录切换自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并清理 `resume/`；插件外部手动执行 `agy login` 换号属于不受支持的操作（换号前应停服并清理恢复目录）。不读取、复制或哈希 OAuth 凭据，不调用 `login --status` 识别账号。
+- **受信任单用户、单账号边界**：插件内登录切换自动轮换 `auth-epoch-v1.json`、同步撤销存量会话并尝试清理 `resume/`；插件外部手动执行 `agy login` 换号属于不受支持的操作（换号前应停服并清理恢复目录）。不读取、复制或哈希 OAuth 凭据，不调用 `login --status` 识别账号。
 - **检查点撤销失败 fail-closed 修复**：针对 `3f02f47` 复现的“锁超时、写入/替换失败、只读/满盘或旧槽位被占用时仍继续发包”问题，发包前 `discard_persisted(..., strict=True)` 须在索引事务内原子删除旧绑定并写入撤销水位；任一撤销失败均直接阻断发送（`CLOSED`，`no_retry=True`）并退役会话，旧运行时延迟保存亦被撤销水位拒绝并销毁。
-- **隐私与磁盘预算边界**：`index-v1.json` 仅存元数据与哈希（受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载可自动清理 `resume/`。
+- **隐私与磁盘预算边界**：`index-v1.json` 不存对话正文，但含 ACP 会话 ID、绑定元数据与哈希（同样应视作私密数据）（受 `max_slots` 与 `16 MiB` 字节预算约束）；真实 1.6.1 实测两个合成会话关闭后单槽位普通文件分别约 `1.46 MB` 和 `1.66 MB`（含 32 条历史、1 张历史图片和约 32 KB 工具结果），目录累计约 `3.79 MiB`，可能包含数据库、图片、工具输出与日志。实际轨迹级磁盘预算列为后续优化，不阻断本次交付。关闭 `experimental_session_resume` 并重载将尝试清理 `resume/`；受权限、磁盘或占用等影响可能残留，须检查实际清理结果。该预算不是轨迹数据磁盘限额。
 
-- **协议实测（2026-12-20，`xiaoyu` Linux 容器，官方原生 `/AstrBot/data/tools/agy/antigravity` `1.6.1`，`gemini-4-hydrogen` / `low`）**：
+- **协议实测（2026-12-20，Linux 容器，官方原生 CLI `1.6.1`，`gemini-4-hydrogen` / `low`）**：
   - 握手声明 `agentInfo={"name":"Antigravity ACP Server","version":"1.6.1"}`、`sessionCapabilities` 含 `resume/close/load/list/additionalDirectories/fork`、`_meta.antigravity` 含 `tier/systemPrompt.append/autoReview/turnUsage: true`；`available_commands_update` 下发 14 条命令。MCP 建连首帧为 `server/discover`（`2026-07-28`），回 `-32601` 后自动回退 `initialize`（`2025-11-25`）。
   - 懒加载 MCP 显式携带 `name="call_mcp_tool"`、`kind="execute"`、`ServerName="astrbot"`（无 8 位十六进制后缀），无参 `ping_probe` 的 `Arguments` 与 `tools/call.arguments` 均为 `{}`。提前加载直调显式携带 `name="mcp_astrbot_<wire>"`、`kind="other"` 并附 `toolSummary`。
   - 权限拒绝后均返回 `stopReason="end_turn"` 且正文为空；纯聊天诱导 `run_command` 时，插件在 `tool_call` 通知阶段即抛 `BuiltinDenied("TOOLS_DISABLED")`（`no_retry=no_fallback=True`）。
@@ -197,12 +201,12 @@ git diff --check
 **v0.16.0 生产容器实机复验与 #127 修复验收（2026-12-21）**
 
 - **缺陷定位与修复（[PR #127](https://github.com/sl251/astrbot_plugin_antigravity_acp/pull/127)）**：在真实宿主 AstrBot 4.30.x 的流式执行链路中，`ToolLoopAgentRunner._step()` 收到首个非 chunk 最终帧即 `break` 并经 `aclosing().aclose()` 关闭生成器；修复前 `text_chat_stream()` 停留在交付最终帧处收到 `GeneratorExit`，导致底层未确认 `done_delivered`、跳过 `checkpoint_resumable()` 并在停机时撤销检查点。修复后 `text_chat_stream()` 直接返回异步生成器以保留 `aclose()` 与 `athrow()` 区分，在最终帧交付遇 `GeneratorExit` 时仅当流式、可持久化、已启用恢复且未触发 `abort_signal` 时推进底层事件流一次完成结算，同时补齐 `continuation=False` 的 `host_signal` 传递、`checkpoint_resumable()` 前再次检查 `host_signal` 及 `done_seen` 防重放一致性。
-- **CI 与本地离线全量回归**：PR #125、#126、#127 全部 GitHub Actions 任务通过（Ubuntu/Windows × Python 3.11/3.12、AstrBot v4.29.4 与 v4.30.0 源码契约、Docker/macOS CLI 环境隔离；PR #127 为 16/16 checks 全绿）。本地离线全量（Python 3.13.5 / Node）：`unittest`（`-W error::ResourceWarning`）**783 项通过**（skipped=24，含新增 5 项流式早关跨重启测试）、`compileall` 通过、`tools/check_sensitive.py` **0 命中**、前端 `node --test tests/setup.test.mjs` **116 项通过**。
+- **CI 与本地离线全量回归**：PR #125、#126、#127 全部 GitHub Actions 任务通过（Ubuntu/Windows × Python 3.11/3.12、AstrBot v4.29.4 与 v4.30.0 源码契约、Docker/macOS CLI 环境隔离；PR #127 在同一 HEAD `d2a454d` 的 [pull_request](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50672670373) 与 [push](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50672665937) 两次运行各 8/8 jobs 全绿）。[PR CI Ubuntu / Python 3.12 日志](https://github.com/sl251/astrbot_plugin_antigravity_acp/actions/runs/50672670373/job/156360082793) 确认 `unittest` 共 **783 项，759 通过、24 跳过**，前端 **116/116 通过**（0 失败、0 跳过）。PR 正文另记本地 Python 3.13.5 使用 `-W error::ResourceWarning`、`compileall` 通过及 `tools/check_sensitive.py` 0 命中；本地原始输出未独立取得，不将 CI 数字当作本地原始记录。含新增 5 项流式早关跨重启测试。
 - **真实宿主生产容器实机验收（Linux Docker / AstrBot v4.30.4 / Python 3.12.13 / 官方 AGY CLI 1.6.1，模型 `gemini-4-hydrogen` / `medium`）**：
-  - 容器内定向回归 `tests.test_session_resume` + `tests.test_tool_pipeline` + `tests.test_astrbot_430_contract` **116 项通过**（skipped=2，无失败）。
+  - 容器内定向回归 `tests.test_session_resume` + `tests.test_tool_pipeline` + `tests.test_astrbot_430_contract` 记录为 116 项、跳过 2 项、无失败（原始输出未独立取得，不将 116 全计为实际通过）。
   - 开启 `experimental_session_resume = true`，经真实 webchat（`/api/v1/unified-chat/ws`）在固定会话连聊 2 轮，第 2 轮同进程复用：`reused=true`、`input_cached=19711`、`replay_bytes=0`。
   - 执行 `docker restart astrbot` 后核验：`resume/index-v1.json` 成功保留该会话绑定记录，且 `resume/` 下 `antigravity-oauth-token` 数量为 **0**。
-  - 重启后第 3 轮直接命中 `session/resume` 跨重启恢复：`reused=true`、`rebuild_reasons=[]`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`，准确复述重启前上下文内容。
+  - 重启后第 3 轮直接命中 `session/resume` 跨重启恢复：`reused=true`、`rebuild_reasons=[]`、`replay_bytes=0`、`input_cached=20682`、`input_other=2548`，准确复述重启前上下文内容。该单次样本中的 ACP 复用、零历史回放和上游 Token 缓存量是不同指标，不构成固定收益保证。
   - 关闭 `experimental_session_resume = false` 并重启后，自动清空 `resume/` 目录；默认模式 webchat 端到端正常，无 fallback。
 - **未验证边界**：原生 Windows/macOS 实机（含高 DPI 真实宿主 iframe 自绘下拉真机确认与 Windows 实机跨重启恢复）、开启跨重启恢复下真实多步工具交接跨重启（离线已覆盖）、长期高并发与轨迹级磁盘预算限流、CLI 1.6.1 的 `#41` 内置 `read_file` 专项探针（`builtin_read_file` 已验证版本仍限 `1.5.17`/`1.5.18`/`1.6.0`）。
 

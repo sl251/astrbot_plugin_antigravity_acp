@@ -75,7 +75,9 @@ GET `setup/status` 的 `tool_policy` 字段与 POST `setup/tool-policy` 的成�
 
 `eager_mcp_tools` 在 AstrBot 的插件配置中保存，重载后应用。填写宿主工具名或 MCP 暴露名，也可填 `["*"]` 为当前可用的全部工具启用提前加载。省略或填 `[]` 时沿用 CLI 默认加载方式。选择性加载已在官方 AGY CLI 1.5.26 的 ACP 会话中验证。[配置定义](../_conf_schema.json) · [实测记录](testing.md#v0130-宿主工具与额度回归)
 
-`experimental_session_resume`（默认 `false`）在 AstrBot 的插件配置中保存，重载后生效。开启后对具备持久实例身份且干净结束的会话保留无 OAuth 残留的独立轨迹目录（最多 24 小时，按 LRU 淘汰），支持宿主重启、插件热重载、空闲回收及容量淘汰后经 `session/resume` 恢复并重建全新工具桥；插件内登录切换与单会话手动重建会自动失效清盘，无法检测外部手动 `agy login` 换号。关闭并重载即可回退并自动清理残留目录。[配置定义](../_conf_schema.json) · [实测记录](testing.md#agy-161-协议与跨重启恢复验收123)
+### 实验性会话恢复配置
+
+`experimental_session_resume` 默认 `false`，在 AstrBot 的插件配置中保存、重载后生效，并非 WebUI 工具策略接口的字段。仅适用于受信任的单用户、单账号部署，有唯一持久实例及稳定会话身份且认证代次可用的会话才有资格恢复。仅干净终态在正常回收或停止时保存检查点；取消、异常退出、认证变化、手动重建等不保证保留。恢复使用 `session/resume` 并重新建立工具桥和权限账本，条件失配可以冷重建。索引 24 小时 TTL、槽位上限及 16 MiB 字节预算均不等于轨迹目录的磁盘使用上限。保存/恢复时清扫已知认证文件，但 CLI 轨迹可能含聊天、图片、工具数据及日志；插件外换账号无法可靠检测，须先停服并清理旧恢复数据。关闭并重载触发清理，若失败需停服确认残留。详见[安全与运行边界](architecture.md#实验性跨重启恢复) · [配置定义](../_conf_schema.json) · [历史实测](testing.md#agy-161-协议与跨重启恢复验收123)。
 
 ## 官方 CLI 额度
 
@@ -104,6 +106,8 @@ GET `monitor/status` 使用 schema v2，含 `routing`、失败摘要、窗口及
 - `pool` 保留原字段，新增 `waiting_callers`、`active_requests`（当前租约数）、`max_concurrent`、`max_pending` 和 `queue_timeout`（秒），反映当前状态。
 
 `summary.rebuild_summary` 仅统计已发送、有稳定会话身份且排除 `cold_start` 和 `no_identity` 的重建。每轮只计一个主因。`total` 为重建总数，`reason` 和 `count` 是最常见主因及其次数。无样本时返回 `null`。同一主因出现至少两次时，面板可显示对应提示。
+
+`history_relation` 为宿主历史的摘要关系；`primary_reason/rebuild_reasons` 表示重建原因；`runtime_restart` 是无活动客户端时的重建原因之一，不等于已恢复。`reused` 表示 ACP 复用判定，`input_cached` 来自上游报告的缓存读取 Token（缺失量保持未知），指标与复用率不可互换。参见[历史关系](architecture.md#历史关系重建原因与遥测)。
 
 完成计量的轮次满足 `prompt_bytes = current_bytes + replay_bytes + transient_wire_bytes`。三项依次为必需的当前输入或工具交换、历史文本和图片标注、带包装和分隔符的临时上下文，均以 UTF-8 计量，图片二进制数据单独限额。旧记录缺少分项时不推算回放量，计量前终止的请求将未知字节数和裁剪条数记为 `null`。
 

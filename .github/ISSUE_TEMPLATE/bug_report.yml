@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先阅读并核对隐私边界：**请勿粘贴** OAuth 令牌、授权链接或授权码、Google 账号/邮箱、代理地址或账密、聊天原文、群号、完整调试日志或含个人用户名的本地绝对路径。
+        提交前请先阅读并核对隐私边界：**请勿粘贴** OAuth 令牌、授权链接或授权码、Google 账号/邮箱、代理地址或账密、聊天原文、群号、完整调试日志、会话轨迹/检查点或含个人用户名的本地绝对路径。
 
   - type: textarea
     id: steps
@@ -35,7 +35,7 @@ body:
     id: diagnostics
     attributes:
       label: 脱敏诊断报告
-      description: 推荐在 AstrBot WebUI 中打开「Antigravity ACP → 环境与认证 → 高级诊断」，点击「复制脱敏诊断报告」并粘贴到此处。若面板无法打开，可补充插件版本、AstrBot 版本、AGY CLI 版本、操作系统及脱敏后的 /agy doctor 输出。
+      description: 推荐在 AstrBot WebUI 中打开「Antigravity ACP → 环境与认证 → 高级诊断」，点击「复制脱敏诊断报告」，人工复核确认无私人数据后粘贴到此处。若面板无法打开，可补充插件版本、AstrBot 版本、AGY CLI 版本、操作系统、是否为 Docker、脱敏后的 /agy doctor 输出。面板布局问题请注明浏览器版本、缩放比例和视口。
       placeholder: 在此粘贴脱敏诊断报告…
       render: text
     validations:
@@ -46,5 +46,5 @@ body:
     attributes:
       label: 提交前确认
       options:
-        - label: 我已确认上述内容不包含凭据、账号标识、代理地址/账密、聊天原文、群号或完整敏感日志
+        - label: 我已确认上述内容不包含凭据、账号标识、代理地址/账密、聊天原文、群号、会话轨迹/检查点或完整敏感日志
           required: true

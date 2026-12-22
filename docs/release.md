@@ -3,7 +3,7 @@
 ## 准备版本并打 tag
 
 1. 维护者按[测试与交付规范](testing.md#实机验收)确认本次验收范围和结果。将 [metadata.yaml](../metadata.yaml) 的 `version`、[agy_provider/_version.py](../agy_provider/_version.py) 的 `PLUGIN_VERSION` 与 [CHANGELOG.md](../CHANGELOG.md) 的版本段落统一为同一个版本号，三处都省略 `v` 前缀。变更记录用 `## X.Y.Z` 或 `## X.Y.Z（YYYY-MM-DD）` 作标题，写入非空正文。预发布的三处版本号都保留完整后缀。
-2. 将发版提交合入并推送到默认分支 `main`，在 Actions 确认目标提交的 Ubuntu、Windows × Python 3.11、3.12 四组回归均通过。首次采用此流程时，先将 [test.yml](../.github/workflows/test.yml) 的 `workflow_call` 与 [release.yml](../.github/workflows/release.yml) 一起合入 `main`。GitHub 对 `./.github/workflows/test.yml` 的本地引用从调用方的同一提交取文件，因此 tag 指向的提交也必须同时包含这两个工作流。见 [GitHub Actions 复用工作流文档](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow)。
+2. 将发版提交合入并推送到默认分支 `main`，在 Actions 确认目标提交完整 CI 全绿：Ubuntu、Windows × Python 3.11、3.12 四组回归，Docker/macOS CLI 环境隔离与 AstrBot 4.29.4/4.30.0 固定源码契约（当前共 8 个 job）。[test.yml](../.github/workflows/test.yml) 已声明 `workflow_call`，供 [release.yml](../.github/workflows/release.yml) 复用。GitHub 对 `./.github/workflows/test.yml` 的本地引用从调用方的同一提交取文件，因此 tag 指向的提交也必须同时包含这两个工作流。见 [GitHub Actions 复用工作流文档](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#calling-a-reusable-workflow)。
 3. 确认本地和远端都没有同名 tag，且 GitHub 上没有同名 Release。下例的版本和 SHA 需替换为本次发布值，并使用 `main` 上已经通过 CI 的完整提交 SHA。两条查询应均无输出，且远端查询成功。
 
    ```sh
@@ -30,7 +30,7 @@ CHANGELOG 和 GitHub Release 面向插件用户，不作为开发交付或验收
 
 - 按用户可感知的新增功能、修复、体验改进、安全变化和必要的升级说明组织，短版本直接使用简短条目。
 - 保留兼容版本、配置迁移、破坏性变更、回滚方法、实际已知限制及贡献者致谢；有未确认的兼容性或能力边界时不要写成已支持。
-- 避免罗列内部任务编号、函数名、实现过程、测试条数、CI 矩阵、实机验收步骤、模型审查过程和部署日志；测试与交付证据留在 PR、Issue 或专门的开发文档。
+- 避免罗列内部任务编号、函数名、实现过程、测试条数、CI 矩阵、实机验收步骤、模型审查过程和部署日志；测试与交付证据留在 PR、Issue 或专门的开发文档。确需保留历史发布摘要中的关键数字时分清运行总数、实际通过与跳过，并链接原证据；不把多个 workflow 的任务数当成单一矩阵大小，不把一次生产样本推广为全面兼容。历史版本正文原则上保留，仅纠正可核实的事实错误或隐私暴露，不改已发布 tag/附件。
 - 可保留 Issue/PR 链接供用户追溯。安装包 SHA-256 与工作流自动附加的 CI 链接保持不变。
 - 保持唯一版本标题与非空正文；不改历史 tag、安装包或版本事实。中英文发布说明如同时提供，内容应一致。
 
