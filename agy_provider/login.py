@@ -5,7 +5,7 @@ import re
 import secrets
 import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .errors import AgyError
 from .paths import windows_long_path
@@ -124,11 +124,27 @@ class LoginFlow:
         for match in re.finditer(r'''https://accounts\.google\.com/[^\s"'<>\x1b]{1,8192}(?=[\s"'<>\x1b])''', text):
             url = match[0]
             parsed = urlsplit(url)
-            if parsed.netloc == "accounts.google.com" and not any(ord(c) < 32 for c in url):
-                self.url = url
-                self.state = "waiting"
-                ready.set()
-                return
+            if (
+                parsed.netloc != "accounts.google.com"
+                or parsed.path not in {"/o/oauth2/auth", "/o/oauth2/v2/auth"}
+                or "#" in url
+                or any(ord(c) < 32 for c in url)
+            ):
+                continue
+            # CLI versions may supply different fields. Check known parameters only when present.
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if not query or ("response_type" in query and query["response_type"] != ["code"]):
+                continue
+            if "state" in query and not all(query["state"]):
+                continue
+            if any(len(query.get(key, ())) > 1 for key in (
+                "client_id", "redirect_uri", "state", "scope", "code_challenge", "code_challenge_method",
+            )):
+                continue
+            self.url = url
+            self.state = "waiting"
+            ready.set()
+            return
 
     async def _run(self):
         readers = []

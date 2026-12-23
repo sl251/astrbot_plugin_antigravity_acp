@@ -37,6 +37,37 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ready.is_set())
             self.assertEqual(self.flow.url, URL)
 
+    async def test_skip_unrelated_links_and_wait_for_complete_v2_url(self):
+        url = ("https://accounts.google.com/o/oauth2/v2/auth?response_type=code"
+               "&redirect_uri=https%3A%2F%2Fexample.org%2Fcallback&extra=a&extra=b")
+        stream = asyncio.StreamReader()
+        ready = asyncio.Event()
+        task = asyncio.create_task(self.flow._drain(stream, ready))
+        stream.feed_data(b"https://accounts.google.com/help " + url[:-4].encode())
+        await asyncio.sleep(0)
+        self.assertFalse(ready.is_set())
+        stream.feed_data((url[-4:] + " " + URL + "\n").encode())
+        stream.feed_eof()
+        await task
+        self.assertEqual((self.flow.url, self.flow.state), (url, "waiting"))
+
+    def test_reject_invalid_authorization_links_and_keep_scanning(self):
+        for bad in (
+            URL.replace("/auth?", "/auth/next?"), URL.replace("/auth?", "/Auth?"),
+            URL.replace(".com/", ".com:443/"), URL.replace(".com/", ".com.evil.test/"),
+            URL.replace("https://", "https://user@"), URL.split("?")[0],
+            URL + "#", URL + "#part", URL + "&response_type=", URL + "&response_type=token",
+            URL + "&response_type=code&response_type=code", URL + "&%73tate=again",
+            URL.replace("state=fake-only", "state="),
+        ):
+            with self.subTest(bad=bad):
+                ready = asyncio.Event()
+                self.flow.url = ""
+                self.flow._find_url(bad + "\n", ready)
+                self.assertFalse(ready.is_set())
+                self.flow._find_url(bad + " " + URL + "\n", ready)
+                self.assertEqual(self.flow.url, URL)
+
     async def test_long_output_and_untrusted_hosts(self):
         for text in (
             "x" * 100000,
