@@ -10,9 +10,95 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from agy_provider.errors import AgyError
 from agy_provider.process import capture, spawn, stop_process
+from agy_provider.windows_job import WindowsJob
+from tests import astrbot_stub  # noqa: F401
 
 
 class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    def test_job_attach_failure_reports_stage_and_closes_handles(self):
+        for stage, closes in (("CreateJobObjectW", 0), ("SetInformationJobObject", 1),
+                              ("OpenProcess", 1), ("AssignProcessToJobObject", 2)):
+            api = Mock()
+            getattr(api, stage).return_value = 0
+            with (
+                self.subTest(stage=stage),
+                patch("agy_provider.windows_job.os", SimpleNamespace(name="nt")),
+                patch.object(ctypes, "WinDLL", return_value=api, create=True),
+                patch.object(ctypes, "get_last_error", return_value=5, create=True),
+                patch("astrbot.api.logger.warning") as warning,
+            ):
+                self.assertIsNone(WindowsJob.attach(123))
+                warning.assert_called_once_with(f"AGY Windows stage={stage} winerror=5")
+                self.assertEqual(api.CloseHandle.call_count, closes)
+
+    async def test_job_stop_timeout_reports_last_active_count_and_closes(self):
+        def query(handle, kind, info, size, unused):
+            info._obj.ActiveProcesses = 2
+            return True
+
+        api = Mock()
+        api.QueryInformationJobObject.side_effect = query
+        with (
+            patch("agy_provider.windows_job.asyncio") as clock,
+            patch("astrbot.api.logger.warning") as warning,
+        ):
+            clock.get_running_loop.return_value.time.side_effect = [10, 13]
+            await WindowsJob(api, 7).stop()
+            warning.assert_called_once_with("AGY Windows stage=job_stop_timeout active_processes=2")
+            api.CloseHandle.assert_called_once_with(7)
+
+    async def test_taskkill_outcomes(self):
+        for status, code, fails in ((0, None, False), (128, 0, False), (128, None, True),
+                                    (1, 0, True), (5, None, True)):
+            proc = SimpleNamespace(pid=123, returncode=code, wait=AsyncMock())
+            killer = SimpleNamespace(wait=AsyncMock(return_value=status))
+            with (
+                self.subTest(status=status, code=code),
+                patch("agy_provider.process.os", SimpleNamespace(name="nt", environ={})),
+                patch("agy_provider.process.asyncio.create_subprocess_exec", return_value=killer) as create,
+                patch("astrbot.api.logger.warning") as warning,
+            ):
+                if fails:
+                    with self.assertRaises(AgyError) as caught:
+                        await stop_process(proc)
+                    self.assertEqual(caught.exception.code, "TRANSPORT")
+                    warning.assert_called_once_with(
+                        f"AGY Windows stage=taskkill returncode={status} process_returncode={code}"
+                    )
+                else:
+                    await stop_process(proc)
+                    warning.assert_not_called()
+                    proc.wait.assert_awaited_once()
+                self.assertEqual(create.await_args.args, ("taskkill", "/PID", "123", "/T", "/F"))
+
+    async def test_taskkill_timeout_and_unavailable_are_diagnosed(self):
+        for unavailable in (False, True):
+            proc = SimpleNamespace(pid=123, returncode=None, kill=Mock(), wait=AsyncMock())
+            killer = SimpleNamespace(wait=AsyncMock(side_effect=[TimeoutError(), 9]), kill=Mock())
+            create = AsyncMock(side_effect=OSError(5, "synthetic") if unavailable else None,
+                               return_value=killer)
+            with (
+                self.subTest(unavailable=unavailable),
+                patch("agy_provider.process.os", SimpleNamespace(name="nt", environ={})),
+                patch("agy_provider.process.asyncio.create_subprocess_exec", create),
+                patch("astrbot.api.logger.warning") as warning,
+            ):
+                with self.assertRaises(AgyError) as caught:
+                    await stop_process(proc)
+                self.assertEqual(caught.exception.code, "TRANSPORT")
+                if unavailable:
+                    warning.assert_called_once_with(
+                        "AGY Windows stage=taskkill_unavailable winerror=None errno=5 process_returncode=None"
+                    )
+                    proc.kill.assert_called_once_with()
+                else:
+                    warning.assert_called_once_with(
+                        "AGY Windows stage=taskkill_timeout returncode=9 process_returncode=None"
+                    )
+                    killer.kill.assert_called_once_with()
+                    self.assertEqual(killer.wait.await_count, 2)
+                proc.wait.assert_not_awaited()
+
     @unittest.skipUnless(os.name == "nt", "Windows host crash")
     async def test_host_abrupt_exit_closes_job_and_kills_owned_child(self):
         script = """

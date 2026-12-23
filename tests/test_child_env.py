@@ -48,7 +48,7 @@ if args == ["--version"]:
 elif args[-1:] == ["--help"]:
     print("--gemini-dir --app-data-dir --login --include-default-customizations", echo)
 elif args == ["acp", "--login"]:
-    print("https://accounts.google.com/test", echo, flush=True)
+    print("https://accounts.google.com/o/oauth2/auth?state=fake", echo, flush=True)
     sys.stdin.readline()
     print("sign in failed", echo, file=sys.stderr)
     sys.exit(1)
@@ -185,7 +185,7 @@ class ChildEnvLaunchTests(unittest.IsolatedAsyncioTestCase):
             while login.busy and login.state != "waiting":
                 await asyncio.sleep(0.01)
         link = login.snapshot("test")
-        self.assertEqual(link["url"], "https://accounts.google.com/test")
+        self.assertEqual(link["url"], "https://accounts.google.com/o/oauth2/auth?state=fake")
         await login.submit("test", link["ticket"], "synthetic-one-time-code")
         await asyncio.wait_for(login.task, 8)
         self.assertEqual(login.error, "AUTH")
