@@ -12,6 +12,40 @@ class ModelSelection:
     model: str
     effort: str
     effective_effort: str
+    default_level: str | None = None
+    legacy: bool = False
+
+    def matches_update(self, update: dict) -> bool:
+        """Only ignore unambiguous echoes of the selected model and level."""
+        if update.get("sessionUpdate") == "current_model_update":
+            # set_model uses the exact catalog ID. A modern base ID alone
+            # cannot confirm an explicitly selected thought level.
+            return (
+                (self.legacy or self.effective_effort == "default")
+                and update.get("currentModelId") == self.model
+            )
+
+        try:
+            config = options(update)
+        except AgyError:
+            return False
+        models = list(_matching_options(config, "model"))
+        levels = list(_matching_options(config, "thought_level"))
+        if len(models) != 1 or models[0].get("currentValue") != self.model:
+            return False
+        # A second entry can reuse a category's custom ID without repeating its category.
+        ids = [item.get("id") for item in config]
+        if ids.count(models[0]["id"]) != 1:
+            return False
+        expected = self.default_level if self.effective_effort == "default" else self.effective_effort
+        if expected is None:
+            return not levels
+        return (
+            len(levels) == 1
+            and levels[0]["id"] != models[0]["id"]
+            and ids.count(levels[0]["id"]) == 1
+            and levels[0].get("currentValue") == expected
+        )
 
 
 def split_model_effort(model: str) -> tuple[str, str | None]:
@@ -59,15 +93,12 @@ def options(result: dict) -> list[dict]:
     return entries
 
 
+def _matching_options(config: list[dict], category: str):
+    return (opt for opt in config if opt.get("id") == category or opt.get("category") == category)
+
+
 def find_option(config: list[dict], category: str) -> dict | None:
-    return next(
-        (
-            opt
-            for opt in config
-            if opt.get("id") == category or opt.get("category") == category
-        ),
-        None,
-    )
+    return next(_matching_options(config, category), None)
 
 
 def choices(option: dict | None) -> dict[str, str]:
@@ -142,8 +173,9 @@ async def select(
             from astrbot.api import logger
 
             logger.warning("AGY 使用显式思考档位覆盖模型变体的档位。")
-    selection = ModelSelection(model, effort, fallback_effort if effort == "default" else effort)
-    effort = selection.effective_effort
+    requested_effort = effort
+    if effort == "default":
+        effort = fallback_effort
     modern = bool(option_models)
     current = model_option.get("currentValue") if modern else _model_data(result).get("currentModelId")
     confirmed = current == model
@@ -195,5 +227,11 @@ async def select(
             if actual:
                 config = changed
     client.confirmed_model = model if confirmed else None
-    client.model_selection = selection
+    # With no explicit level, the CLI keeps its own default for the selected model.
+    default_level = find_option(config, "thought_level") if effort == "default" else None
+    client.model_selection = ModelSelection(
+        model, requested_effort, effort,
+        default_level=default_level.get("currentValue") if default_level else None,
+        legacy=not modern,
+    )
     return config
