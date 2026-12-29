@@ -675,6 +675,24 @@ class AcpClient:
             self.available_commands = available
             self._commands_received.set()
 
+    def _matches_confirmed_config(self, update: dict) -> bool:
+        model = self.confirmed_model
+        selection = self.model_selection
+        if not model or selection is None:
+            return False
+        effort = selection.effective_effort
+        if update.get("sessionUpdate") == "current_model_update":
+            return effort == "default" and update.get("currentModelId") == model
+        entries = update.get("configOptions")
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            return False
+
+        def matches(key, expected):
+            found = [item for item in entries if item.get("id") == key or item.get("category") == key]
+            return len(found) == 1 and found[0].get("currentValue") == expected
+
+        return matches("model", model) and (effort == "default" or matches("thought_level", effort))
+
     def _on_update(self, params: object) -> None:
         if not isinstance(params, dict):
             return
@@ -710,6 +728,8 @@ class AcpClient:
             self.context_usage.observe(update)
             return
         if kind in {"current_model_update", "config_option_update"}:
+            if self._matches_confirmed_config(update):
+                return
             self.context_usage.observe({})
             self.context_usage.model_known = False
             return
